@@ -26,7 +26,7 @@ Running the command will open the cokacdir management TUI. Then:
 2. After installation completes, enter a bot token for Telegram, Discord, or Slack
 3. Press **`s`** to start the server
 
-That’s it — open your chat app and start chatting with your bot.
+That's it — open your chat app and start chatting with your bot.
 
 ## Key Features
 
