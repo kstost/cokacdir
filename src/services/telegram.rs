@@ -3963,15 +3963,19 @@ fn expand_user_path(path: &str) -> String {
 fn is_codex_ultra_effort_model(model: Option<&str>) -> bool {
     matches!(
         model,
-        Some("codex:gpt-6-astra")
+        Some("codex:gpt-6.2-astra")
+            | Some("codex:gpt-6.2-sol")
+            | Some("codex:gpt-6-astra")
             | Some("codex:gpt-6.1-sol")
+            | Some("codex:gpt-6.1-terra")
+            | Some("codex:gpt-6-sol")
             | Some("codex:gpt-5.6-sol")
             | Some("codex:gpt-5.6-terra")
     )
 }
 
 fn is_codex_luna(model: Option<&str>) -> bool {
-    matches!(model, Some("codex:gpt-5.6-luna"))
+    matches!(model, Some("codex:gpt-6-luna") | Some("codex:gpt-5.6-luna"))
 }
 
 fn is_codex_low_to_xhigh_model(model: Option<&str>) -> bool {
@@ -3991,8 +3995,13 @@ fn is_codex_max_effort_model(model: Option<&str>) -> bool {
 fn codex_default_effort(model: Option<&str>) -> Option<&'static str> {
     match model {
         Some("codex:gpt-5.6-sol") => Some("low"),
-        Some("codex:gpt-6-astra")
+        Some("codex:gpt-6.2-astra")
+        | Some("codex:gpt-6.2-sol")
+        | Some("codex:gpt-6-astra")
         | Some("codex:gpt-6.1-sol")
+        | Some("codex:gpt-6.1-terra")
+        | Some("codex:gpt-6-sol")
+        | Some("codex:gpt-6-luna")
         | Some("codex:gpt-5.6-terra")
         | Some("codex:gpt-5.6-luna")
         | Some("codex:gpt-5.5")
@@ -4051,8 +4060,12 @@ mod effort_validation_tests {
     #[test]
     fn astra_sol_and_terra_accept_extended_effort_values() {
         for (model, default_effort) in [
+            ("codex:gpt-6.2-astra", "medium"),
+            ("codex:gpt-6.2-sol", "medium"),
             ("codex:gpt-6-astra", "medium"),
             ("codex:gpt-6.1-sol", "medium"),
+            ("codex:gpt-6.1-terra", "medium"),
+            ("codex:gpt-6-sol", "medium"),
             ("codex:gpt-5.6-sol", "low"),
             ("codex:gpt-5.6-terra", "medium"),
         ] {
@@ -4096,22 +4109,18 @@ mod effort_validation_tests {
 
     #[test]
     fn luna_accepts_max_but_not_minimal_or_ultra() {
-        for effort in ["low", "medium", "high", "xhigh", "max"] {
-            assert!(is_valid_codex_effort(Some("codex:gpt-5.6-luna"), effort));
+        for model in ["codex:gpt-6-luna", "codex:gpt-5.6-luna"] {
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                assert!(is_valid_codex_effort(Some(model), effort));
+            }
+            assert!(!is_valid_codex_effort(Some(model), "minimal"));
+            assert!(!is_valid_codex_effort(Some(model), "ultra"));
+            assert_eq!(
+                valid_effort_values("codex", Some(model)),
+                "low, medium, high, xhigh, max"
+            );
+            assert_eq!(codex_default_effort(Some(model)), Some("medium"));
         }
-        assert!(!is_valid_codex_effort(
-            Some("codex:gpt-5.6-luna"),
-            "minimal"
-        ));
-        assert!(!is_valid_codex_effort(Some("codex:gpt-5.6-luna"), "ultra"));
-        assert_eq!(
-            valid_effort_values("codex", Some("codex:gpt-5.6-luna")),
-            "low, medium, high, xhigh, max"
-        );
-        assert_eq!(
-            codex_default_effort(Some("codex:gpt-5.6-luna")),
-            Some("medium")
-        );
     }
 
     #[test]
@@ -24038,10 +24047,25 @@ async fn handle_model_command(
             msg.push_str("\n<b>Codex:</b>\n");
             msg.push_str("<code>/model codex</code> — default\n");
             msg.push_str(
-                "<code>/model codex:gpt-6-astra</code> — Most capable model for complex, demanding work\n",
+                "<code>/model codex:gpt-6.2-astra</code> — Most capable model for demanding projects\n",
+            );
+            msg.push_str(
+                "<code>/model codex:gpt-6.2-sol</code> — Near-Astra quality for everyday coding and writing at a lower cost\n",
+            );
+            msg.push_str(
+                "<code>/model codex:gpt-6-astra</code> — Previous-generation model for complex, demanding work\n",
             );
             msg.push_str(
                 "<code>/model codex:gpt-6.1-sol</code> — Near-Astra performance for complex work at a lower cost\n",
+            );
+            msg.push_str(
+                "<code>/model codex:gpt-6.1-terra</code> — Fast, efficient model for writing, visual understanding, and computer use\n",
+            );
+            msg.push_str(
+                "<code>/model codex:gpt-6-sol</code> — For complex coding and agentic workflows\n",
+            );
+            msg.push_str(
+                "<code>/model codex:gpt-6-luna</code> — Most efficient model for focused, high-volume tasks\n",
             );
             msg.push_str(
                 "<code>/model codex:gpt-5.6-sol</code> — Reliable agentic workhorse for everyday tasks\n",

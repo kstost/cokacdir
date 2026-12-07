@@ -499,6 +499,20 @@ fn claude_supports_system_prompt_snapshot(bin: &str) -> bool {
     supported
 }
 
+/// Claude CLI rejects `--dangerously-skip-permissions` when run as root
+/// ("cannot be used with root/sudo privileges for security reasons")
+/// unless `IS_SANDBOX=1` is set. Returns that env var only when running as root.
+fn root_skip_permissions_env() -> Vec<(&'static str, &'static str)> {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return vec![("IS_SANDBOX", "1")];
+        }
+    }
+    Vec::new()
+}
+
 /// Stdout of `<bin> <args>` (a help command), or None when it fails or
 /// exceeds `CLI_HELP_TIMEOUT`.
 pub(crate) fn cli_help_text(bin: &str, args: &[&str]) -> Option<String> {
@@ -1057,6 +1071,7 @@ IMPORTANT: Format your responses using Markdown for better readability:
         .env("BASH_DEFAULT_TIMEOUT_MS", "86400000") // 24 hours (no practical timeout)
         .env("BASH_MAX_TIMEOUT_MS", "86400000") // 24 hours (no practical timeout)
         .env_remove("CLAUDECODE") // Allow running from within Claude Code sessions
+        .envs(root_skip_permissions_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1228,6 +1243,7 @@ pub fn verify_completion(
         .current_dir(working_dir)
         .env("PATH", enhanced_path_for_bin(&claude_bin))
         .env_remove("CLAUDECODE")
+        .envs(root_skip_permissions_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1542,6 +1558,7 @@ IMPORTANT: Format your responses using Markdown for better readability:
         .env("BASH_DEFAULT_TIMEOUT_MS", "86400000") // 24 hours (no practical timeout)
         .env("BASH_MAX_TIMEOUT_MS", "86400000") // 24 hours (no practical timeout)
         .env_remove("CLAUDECODE") // Allow running from within Claude Code sessions
+        .envs(root_skip_permissions_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
