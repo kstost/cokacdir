@@ -146,8 +146,8 @@ structured-output requirement for running inference requests.
 For example, the model menu displays:
 
 ```text
-/model agy:gemini-3.8-flash-high — Gemini 3.8 Flash (High)
-/model agy:claude-sonnet-4-6 — Claude Sonnet 4.6 (Thinking)
+/model agy:gemini-4-neon-high — Gemini 4 Neon (High)
+/model agy:claude-opus-5-5-medium — Claude Opus 5.5 (Medium)
 ```
 
 Only the model ID is included in the copyable command, saved for new selections,
