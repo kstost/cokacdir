@@ -151,6 +151,7 @@ Sets the effort level for the current chat's active Claude or Codex provider.
 
 - **Claude**: `low`, `medium`, `high`, `xhigh`, `max`
 - **Other/default Codex models**: `minimal`, `low`, `medium`, `high`, `xhigh`
+- **Codex `gpt-6.3-astra`**: `low`, `medium` (default), `high`, `xhigh`, `max`, `ultra`
 - **Codex `gpt-6.2-astra`**: `low`, `medium` (default), `high`, `xhigh`, `max`, `ultra`
 - **Codex `gpt-6.2-sol`**: `low`, `medium` (default), `high`, `xhigh`, `max`, `ultra`
 - **Codex `gpt-6-astra`**: `low`, `medium` (default), `high`, `xhigh`, `max`, `ultra`
@@ -166,10 +167,11 @@ Sets the effort level for the current chat's active Claude or Codex provider.
 - Without arguments, shows the current provider's value and accepted levels.
 - `reset`, `clear`, or `default` removes the override for the current provider.
 
+Select GPT-6.3 Astra with `/model codex:gpt-6.3-astra`.
 Select GPT-6.2 Astra with `/model codex:gpt-6.2-astra` and GPT-6.2 Sol with `/model codex:gpt-6.2-sol`.
 
 For every explicitly listed model, `xhigh` selects extra-high reasoning.
-`gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`,
+`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`,
 `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna` additionally support `max`
 for maximum reasoning depth; Astra, Sol, and Terra support `ultra` for automatic
 task delegation at the maximum reasoning level. Effort values that are not

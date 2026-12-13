@@ -3963,7 +3963,8 @@ fn expand_user_path(path: &str) -> String {
 fn is_codex_ultra_effort_model(model: Option<&str>) -> bool {
     matches!(
         model,
-        Some("codex:gpt-6.2-astra")
+        Some("codex:gpt-6.3-astra")
+            | Some("codex:gpt-6.2-astra")
             | Some("codex:gpt-6.2-sol")
             | Some("codex:gpt-6-astra")
             | Some("codex:gpt-6.1-sol")
@@ -3995,7 +3996,8 @@ fn is_codex_max_effort_model(model: Option<&str>) -> bool {
 fn codex_default_effort(model: Option<&str>) -> Option<&'static str> {
     match model {
         Some("codex:gpt-5.6-sol") => Some("low"),
-        Some("codex:gpt-6.2-astra")
+        Some("codex:gpt-6.3-astra")
+        | Some("codex:gpt-6.2-astra")
         | Some("codex:gpt-6.2-sol")
         | Some("codex:gpt-6-astra")
         | Some("codex:gpt-6.1-sol")
@@ -4060,6 +4062,7 @@ mod effort_validation_tests {
     #[test]
     fn astra_sol_and_terra_accept_extended_effort_values() {
         for (model, default_effort) in [
+            ("codex:gpt-6.3-astra", "medium"),
             ("codex:gpt-6.2-astra", "medium"),
             ("codex:gpt-6.2-sol", "medium"),
             ("codex:gpt-6-astra", "medium"),
@@ -24046,6 +24049,7 @@ async fn handle_model_command(
         if has_codex {
             msg.push_str("\n<b>Codex:</b>\n");
             msg.push_str("<code>/model codex</code> — default\n");
+            msg.push_str("<code>/model codex:gpt-6.3-astra</code> — GPT-6.3 Astra\n");
             msg.push_str(
                 "<code>/model codex:gpt-6.2-astra</code> — Most capable model for demanding projects\n",
             );
