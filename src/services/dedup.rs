@@ -389,6 +389,8 @@ pub enum DedupMessage {
     Phase(DedupPhase),
     Scanning(String),
     Hashing(String, u8),
+    /// Bytes hashed so far of all candidate files, and their total.
+    HashBytes(u64, u64),
     Deleting(String),
     Log(String),
     Stats {
@@ -532,6 +534,7 @@ fn scan_directory(
 fn compute_md5(
     location: &BoundFileLocation,
     file_size: u64,
+    run_bytes: (u64, u64),
     tx: &Sender<DedupMessage>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Option<String> {
@@ -581,6 +584,11 @@ fn compute_md5(
                 progress.min(100),
             ));
         }
+        let (before_file, total) = run_bytes;
+        let _ = tx.send(DedupMessage::HashBytes(
+            (before_file + bytes_read).min(total),
+            total,
+        ));
     }
 
     let file = reader.into_inner();
@@ -677,6 +685,7 @@ pub(crate) fn run_dedup(
                 return;
             }
 
+            let before_file = accum_bytes;
             accum_bytes += entry.size;
             let pct = if total_bytes > 0 {
                 ((accum_bytes as f64 / total_bytes as f64) * 100.0).round() as u8
@@ -695,7 +704,9 @@ pub(crate) fn run_dedup(
                     continue;
                 }
             };
-            if let Some(hash) = compute_md5(&location, entry.size, &tx, &cancel_flag) {
+            if let Some(hash) =
+                compute_md5(&location, entry.size, (before_file, total_bytes), &tx, &cancel_flag)
+            {
                 let _ = tx.send(DedupMessage::Log(format!(
                     "{} {} % {} {}",
                     hash,
@@ -899,6 +910,28 @@ mod tests {
             path: authorization.resolved_path().to_path_buf(),
             access,
         })
+    }
+
+    #[test]
+    fn hash_progress_counts_every_candidate_byte_up_to_the_total() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), vec![7u8; 200_000]).unwrap();
+        std::fs::write(temp.path().join("b"), vec![7u8; 200_000]).unwrap();
+        std::fs::write(temp.path().join("c"), b"alone").unwrap();
+        let authorization =
+            crate::services::file_ops::capture_directory_authorization(temp.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_dedup(temp.path().to_path_buf(), authorization, tx, Arc::new(AtomicBool::new(false)));
+        let bytes: Vec<(u64, u64)> = rx
+            .try_iter()
+            .filter_map(|message| match message {
+                DedupMessage::HashBytes(done, total) => Some((done, total)),
+                _ => None,
+            })
+            .collect();
+        assert!(bytes.windows(2).all(|pair| pair[0].0 <= pair[1].0), "{bytes:?}");
+        assert_eq!(bytes.last(), Some(&(400_000, 400_000)));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 
     fn files_byte_equal(

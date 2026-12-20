@@ -964,6 +964,98 @@ fn run_crypto_cli_json(
     Ok(CryptoCliEnd::Done)
 }
 
+/// `--dedup <DIR> [--json]`: Shift+X from the command line — the same run
+/// (`services::dedup::run_dedup`): every file below DIR whose bytes equal
+/// another's is removed, one of each kept. Without `--json` the run's log
+/// lines are printed as the Shift+X screen shows them; with it, one JSON
+/// object a line (`"v": 1`): `start`, `phase` (scanning, hashing, deleting,
+/// complete), `stats` {scanned, duplicates, freed}, `hash` {done, total}
+/// (bytes of the candidates hashed), `log` {line}, `error` {message} and
+/// `done` {scanned, duplicates, freed, cancelled}; `stats` and `hash` at most
+/// ten a second. SIGTERM/SIGINT/SIGHUP stop it as Esc does (exit 130).
+fn run_dedup_cli(dir: &std::path::Path, json: bool) -> Result<CryptoCliEnd, String> {
+    use crate::services::dedup::{DedupMessage, DedupPhase};
+    use std::io::Write;
+
+    let emit = |mut event: serde_json::Value| {
+        event["v"] = serde_json::json!(1);
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{}", event).and_then(|()| stdout.flush());
+    };
+    let authorization = crate::services::file_ops::capture_directory_authorization(dir)
+        .map_err(|error| format!("cannot access directory '{}': {error}", dir.display()))
+        .inspect_err(|message| {
+            if json {
+                emit(serde_json::json!({"event": "fatal", "message": message}));
+            }
+        })?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    watch_crypto_cli_stop(cancel_flag.clone());
+    let worker_cancel = cancel_flag.clone();
+    let target = dir.to_path_buf();
+    let worker = std::thread::spawn(move || {
+        crate::services::dedup::run_dedup(target, authorization, tx, worker_cancel)
+    });
+    if json {
+        emit(serde_json::json!({"event": "start", "dir": dir.to_string_lossy()}));
+    }
+    let interval = std::time::Duration::from_millis(100);
+    let mut last_stats: Option<std::time::Instant> = None;
+    let mut last_hash: Option<std::time::Instant> = None;
+    let (mut scanned, mut duplicates, mut freed) = (0usize, 0usize, 0u64);
+    for message in rx {
+        match message {
+            DedupMessage::Phase(phase) if json => {
+                let name = match phase {
+                    DedupPhase::Scanning => "scanning",
+                    DedupPhase::Hashing => "hashing",
+                    DedupPhase::Deleting => "deleting",
+                    DedupPhase::Complete => "complete",
+                };
+                emit(serde_json::json!({"event": "phase", "phase": name}));
+            }
+            DedupMessage::Stats { scanned: s, duplicates: d, freed: f } => {
+                (scanned, duplicates, freed) = (s, d, f);
+                if json && last_stats.is_none_or(|last| last.elapsed() >= interval) {
+                    last_stats = Some(std::time::Instant::now());
+                    emit(serde_json::json!({"event": "stats", "scanned": s, "duplicates": d, "freed": f}));
+                }
+            }
+            DedupMessage::HashBytes(done, total) if json => {
+                if done >= total || last_hash.is_none_or(|last| last.elapsed() >= interval) {
+                    last_hash = Some(std::time::Instant::now());
+                    emit(serde_json::json!({"event": "hash", "done": done, "total": total}));
+                }
+            }
+            DedupMessage::Log(line) => {
+                if json {
+                    emit(serde_json::json!({"event": "log", "line": line}));
+                } else {
+                    println!("{line}");
+                }
+            }
+            DedupMessage::Error(message) => {
+                if json {
+                    emit(serde_json::json!({"event": "error", "message": message}));
+                } else {
+                    eprintln!("[ERROR] {message}");
+                }
+            }
+            _ => {}
+        }
+    }
+    worker.join().map_err(|_| "duplicate removal worker panicked".to_string())?;
+    let cancelled = cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
+    if json {
+        emit(serde_json::json!({
+            "event": "done", "scanned": scanned, "duplicates": duplicates, "freed": freed,
+            "cancelled": cancelled,
+        }));
+    }
+    Ok(if cancelled { CryptoCliEnd::Cancelled } else { CryptoCliEnd::Done })
+}
+
 /// `--enc-names <FILE>...`: what each `.cokacenc` chunk says about itself,
 /// read from its plaintext header without the key: one JSON object a line,
 /// `{"v":1,"path","name","group","index"}` or `{"v":1,"path","error"}`, in the
@@ -1015,6 +1107,8 @@ fn print_help() {
     println!("        --json              With --encrypt/--decrypt: one JSON event per line on");
     println!("                            stdout, including byte progress per phase. SIGTERM or");
     println!("                            SIGINT stops safely (exit 130)");
+    println!("    --dedup <DIR> [--json]  Shift+X: remove every file below DIR whose bytes equal another's,");
+    println!("                            keeping one (verified byte by byte first; --json: events per line)");
     println!("    --enc-names <FILE>...   Print each .cokacenc chunk's original file name (JSON lines;");
     println!("                            read from its header, no key needed)");
     println!("    --md5 <FILE>...         Add content MD5 before each filename's final dot");
@@ -3231,6 +3325,25 @@ fn main() -> io::Result<()> {
                     run_crypto_cli(mode, &parsed.targets)
                 };
                 match result {
+                    Ok(CryptoCliEnd::Done) => {}
+                    Ok(CryptoCliEnd::Cancelled) => std::process::exit(CRYPTO_CLI_CANCELLED_EXIT),
+                    Err(error) => {
+                        eprintln!("Error: {error}");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
+            "--dedup" => {
+                let operands = &args[i + 1..];
+                let json = operands.iter().any(|arg| arg == "--json");
+                let dirs: Vec<&String> = operands.iter().filter(|arg| *arg != "--json").collect();
+                if i != 1 || dirs.len() != 1 || dirs[0].starts_with('-') || operands.len() > 2 {
+                    eprintln!("Error: --dedup requires one <DIR>");
+                    eprintln!("Usage: cokacdir --dedup <DIR> [--json]");
+                    std::process::exit(2);
+                }
+                match run_dedup_cli(std::path::Path::new(dirs[0]), json) {
                     Ok(CryptoCliEnd::Done) => {}
                     Ok(CryptoCliEnd::Cancelled) => std::process::exit(CRYPTO_CLI_CANCELLED_EXIT),
                     Err(error) => {

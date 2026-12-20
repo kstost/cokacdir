@@ -107,6 +107,9 @@ impl DedupScreenState {
                 DedupMessage::Deleting(path) => {
                     self.current_file = path;
                 }
+                // The run's byte count is for `cokacdir --dedup --json`; this
+                // screen shows the per-file percentage as before.
+                DedupMessage::HashBytes(..) => {}
                 DedupMessage::Log(msg) => {
                     self.push_log(msg);
                 }
