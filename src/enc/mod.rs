@@ -22,8 +22,8 @@ use crate::services::file_ops::{
     stable_file_identity, stable_path_identity, ProgressMessage, StablePathIdentity,
 };
 use crypto::{
-    decrypt_chunk_streaming, derive_key, generate_iv, generate_salt, load_key, read_header,
-    write_header, ChunkEncryptor,
+    decrypt_chunk_streaming, decrypt_leading_blocks, derive_key, generate_iv, generate_salt,
+    load_key, read_header, write_header, ChunkEncryptor,
 };
 use error::CokacencError;
 
@@ -2015,6 +2015,11 @@ pub fn unpack_files_with_progress(
     };
     let mut wanted = BTreeSet::new();
     let mut rejected = Vec::new();
+    // Chosen chunks whose names no longer say which archive they belong to
+    // (a copy named "... (1).cokacenc", a renamed chunk): their encrypted
+    // metadata does, read with the key. A chosen chunk takes the place of the
+    // chunk of the same group and position found by name.
+    let mut renamed: Vec<(String, naming::EncFileInfo)> = Vec::new();
     for name in names {
         if let Some(problem) = selected_file_problem(dir, name) {
             rejected.push((name.clone(), problem));
@@ -2025,18 +2030,89 @@ pub fn unpack_files_with_progress(
                 .iter()
                 .any(|chunk| chunk.path.file_name().and_then(|n| n.to_str()) == Some(name.as_str()))
         });
-        match group {
-            Some((group_id, _)) => {
-                wanted.insert(group_id.clone());
-            }
-            None => rejected.push((name.clone(), "Not an encrypted chunk".to_string())),
+        if let Some((group_id, _)) = group {
+            wanted.insert(group_id.clone());
+            continue;
+        }
+        match peek_chunk_metadata(&dir.join(name), password) {
+            Ok(meta) => renamed.push((
+                name.clone(),
+                naming::EncFileInfo {
+                    group_id: meta.group_id,
+                    seq_index: meta.chunk_index,
+                    path: dir.join(name),
+                },
+            )),
+            Err(_) => rejected.push((
+                name.clone(),
+                "Not an encrypted chunk (or one encrypted with another key)".to_string(),
+            )),
         }
     }
-    let groups = all
+    let mut groups: std::collections::BTreeMap<String, Vec<naming::EncFileInfo>> = all
         .into_iter()
-        .filter(|(group_id, _)| wanted.contains(group_id))
+        .filter(|(group_id, _)| {
+            wanted.contains(group_id) || renamed.iter().any(|(_, info)| &info.group_id == group_id)
+        })
         .collect();
+    let mut chosen_by_name: BTreeSet<(String, usize)> = BTreeSet::new();
+    for (group_id, chunks) in &groups {
+        if wanted.contains(group_id) {
+            for chunk in chunks {
+                let chosen = chunk.path.file_name().and_then(|n| n.to_str());
+                if chosen.is_some_and(|chosen| names.iter().any(|name| name == chosen)) {
+                    chosen_by_name.insert((group_id.clone(), chunk.seq_index));
+                }
+            }
+        }
+    }
+    let mut placed: BTreeSet<(String, usize)> = BTreeSet::new();
+    for (name, info) in renamed {
+        let place = (info.group_id.clone(), info.seq_index);
+        if chosen_by_name.contains(&place) || !placed.insert(place) {
+            rejected.push((name, "The same chunk is chosen twice".to_string()));
+            continue;
+        }
+        let chunks = groups.entry(info.group_id.clone()).or_default();
+        chunks.retain(|chunk| chunk.seq_index != info.seq_index);
+        chunks.push(info);
+        chunks.sort_by_key(|chunk| chunk.seq_index);
+    }
     unpack_groups(dir, groups, password, &tx, &cancel_flag, rejected);
+}
+
+/// The encrypted metadata at the start of a chunk, read with the key: which
+/// archive group it belongs to and where. Only the metadata is decrypted; the
+/// header's plaintext name must agree with it.
+fn peek_chunk_metadata(path: &Path, password: &[u8]) -> Result<ChunkMetadata, CokacencError> {
+    let (file, _) = open_regular_file_no_follow(path)?;
+    let mut reader = BufReader::new(file);
+    let (salt, iv, header_name) = read_header(&mut reader)?;
+    let key = derive_key(password, &salt);
+    let mut plain = Vec::new();
+    let mut need = 4usize;
+    decrypt_leading_blocks(&mut reader, &key, &iv, &mut |block| {
+        plain.extend_from_slice(block);
+        if need == 4 && plain.len() >= 4 {
+            let len = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]) as usize;
+            if len == 0 || len > MAX_METADATA_LEN {
+                return Err(CokacencError::MetadataParse(format!(
+                    "Chunk metadata length out of range: {}",
+                    len
+                )));
+            }
+            need = 4 + len;
+        }
+        Ok(need > 4 && plain.len() >= need)
+    })?;
+    let meta: ChunkMetadata = serde_json::from_slice(&plain[4..need])
+        .map_err(|e| CokacencError::MetadataParse(e.to_string()))?;
+    if meta.version != crypto::VERSION || meta.filename != header_name {
+        return Err(CokacencError::MetadataParse(
+            "Chunk metadata does not match its header".to_string(),
+        ));
+    }
+    Ok(meta)
 }
 
 fn unpack_groups(
@@ -3014,6 +3090,104 @@ mod tests {
         let other = temp_dir.path().join("plain.cokacenc");
         fs::write(&other, b"not a chunk").unwrap();
         assert!(describe_chunk(&other).is_err());
+    }
+
+    /// Encrypt `data` as `name` in `dir` (split every `split` bytes) and
+    /// return the chunk paths in order.
+    fn encrypt_for_test(dir: &Path, name: &str, data: &[u8], split: u64, key: &[u8]) -> Vec<PathBuf> {
+        let path = dir.join(name);
+        fs::write(&path, data).unwrap();
+        let packed = pack_file(&path, name, dir, key, split, true, &AtomicBool::new(false)).unwrap();
+        let chunks: Vec<PathBuf> = packed.chunks.iter().map(|chunk| chunk.path.clone()).collect();
+        remove_packed_source(&path, packed, &AtomicBool::new(false)).unwrap();
+        chunks
+    }
+
+    fn unpack_chosen(dir: &Path, names: &[&str], key: &[u8]) -> (Vec<String>, Vec<(String, String)>) {
+        let (tx, rx) = mpsc::channel();
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        unpack_files_with_progress(dir, &names, key, tx, Arc::new(AtomicBool::new(false)));
+        let mut done = Vec::new();
+        let mut errors = Vec::new();
+        for message in rx.try_iter() {
+            match message {
+                ProgressMessage::FileCompleted(name) => done.push(name),
+                ProgressMessage::Error(name, error) => errors.push((name, error)),
+                _ => {}
+            }
+        }
+        (done, errors)
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_chosen_copy_with_a_changed_name_decrypts_and_the_original_chunk_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        let chunks = encrypt_for_test(temp.path(), "app.dmg", b"disk image bytes", u64::MAX, b"key");
+        let original = chunks[0].file_name().unwrap().to_string_lossy().into_owned();
+        let copy = format!("{} (1).cokacenc", original.trim_end_matches(".cokacenc"));
+        fs::copy(&chunks[0], temp.path().join(&copy)).unwrap();
+
+        let (done, errors) = unpack_chosen(temp.path(), &[&copy], b"key");
+
+        assert_eq!((done, errors), (vec!["app.dmg".to_string()], vec![]));
+        assert_eq!(fs::read(temp.path().join("app.dmg")).unwrap(), b"disk image bytes");
+        // the chosen copy was used up; the chunk with the archive's own name is untouched
+        assert_eq!(file_names(temp.path()), vec!["app.dmg".to_string(), original]);
+    }
+
+    #[test]
+    fn a_renamed_piece_of_a_split_file_completes_its_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..20u8).collect();
+        let chunks = encrypt_for_test(temp.path(), "split.bin", &data, 8, b"key");
+        assert_eq!(chunks.len(), 3);
+        fs::rename(&chunks[1], temp.path().join("renamed piece.cokacenc")).unwrap();
+
+        let (done, errors) = unpack_chosen(temp.path(), &["renamed piece.cokacenc"], b"key");
+
+        assert_eq!((done, errors), (vec!["split.bin".to_string()], vec![]));
+        assert_eq!(fs::read(temp.path().join("split.bin")).unwrap(), data);
+        assert_eq!(file_names(temp.path()), vec!["split.bin".to_string()]);
+    }
+
+    #[test]
+    fn the_same_chunk_chosen_twice_is_decrypted_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let chunks = encrypt_for_test(temp.path(), "a.txt", b"once", u64::MAX, b"key");
+        let original = chunks[0].file_name().unwrap().to_string_lossy().into_owned();
+        fs::copy(&chunks[0], temp.path().join("copy.cokacenc")).unwrap();
+
+        let (done, errors) = unpack_chosen(temp.path(), &[&original, "copy.cokacenc"], b"key");
+
+        assert_eq!(done, vec!["a.txt".to_string()]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "copy.cokacenc");
+        assert!(errors[0].1.contains("chosen twice"), "{:?}", errors);
+        assert_eq!(file_names(temp.path()), vec!["a.txt".to_string(), "copy.cokacenc".to_string()]);
+    }
+
+    #[test]
+    fn a_renamed_chunk_of_another_key_or_no_chunk_at_all_fails_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let chunks = encrypt_for_test(temp.path(), "theirs.txt", b"other key", u64::MAX, b"their-key");
+        fs::rename(&chunks[0], temp.path().join("theirs.cokacenc")).unwrap();
+        fs::write(temp.path().join("fake.cokacenc"), b"COKACENC but not really").unwrap();
+
+        let (done, errors) = unpack_chosen(temp.path(), &["theirs.cokacenc", "fake.cokacenc"], b"key");
+
+        assert!(done.is_empty());
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().all(|(_, error)| error.contains("another key")), "{errors:?}");
+        assert_eq!(file_names(temp.path()), vec!["fake.cokacenc".to_string(), "theirs.cokacenc".to_string()]);
     }
 
     #[test]

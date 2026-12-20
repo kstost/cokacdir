@@ -243,6 +243,30 @@ pub fn decrypt_chunk_streaming(
     Ok(())
 }
 
+/// Decrypt a chunk's ciphertext from its start, a block at a time, handing
+/// each plaintext block to `take` until it answers true (it has what it
+/// needs). The rest of the ciphertext is not read. PKCS7 padding is not
+/// removed: callers read only a leading prefix of the plaintext (a chunk's
+/// metadata, which the padding always follows).
+pub fn decrypt_leading_blocks(
+    r: &mut dyn Read,
+    key: &[u8; KEY_LEN],
+    iv: &[u8; 16],
+    take: &mut dyn FnMut(&[u8]) -> Result<bool, CokacencError>,
+) -> Result<(), CokacencError> {
+    let mut decryptor = Aes256CbcDec::new(key.into(), iv.into());
+    loop {
+        let mut block = [0u8; AES_BLOCK];
+        if !read_cipher_block(r, &mut block)? {
+            return Err(CokacencError::InvalidPadding);
+        }
+        decryptor.decrypt_blocks_mut(to_blocks_mut(&mut block));
+        if take(&block)? {
+            return Ok(());
+        }
+    }
+}
+
 /// Read one complete ciphertext block. EOF is valid only before any byte of a
 /// new block has been read; a partial final block is malformed ciphertext.
 fn read_cipher_block(r: &mut dyn Read, block: &mut [u8; AES_BLOCK]) -> Result<bool, CokacencError> {

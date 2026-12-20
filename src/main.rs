@@ -1010,7 +1010,8 @@ fn print_help() {
     println!("                            successful originals are removed");
     println!("    --decrypt <DIR | FILE...>");
     println!("                            Decrypt every archive of DIR, or the archives of the given");
-    println!("                            .cokacenc chunks; successful .cokacenc inputs are removed");
+    println!("                            .cokacenc chunks (a given chunk may be a renamed copy: its");
+    println!("                            archive is read from it); successful .cokacenc inputs are removed");
     println!("        --json              With --encrypt/--decrypt: one JSON event per line on");
     println!("                            stdout, including byte progress per phase. SIGTERM or");
     println!("                            SIGINT stops safely (exit 130)");
