@@ -97,11 +97,14 @@ class RemoteDeletionTests(unittest.TestCase):
             return real_open(parent, name, metadata)
 
         with mock.patch.object(helper, "open_directory", side_effect=swap):
-            with self.assertRaisesRegex(RuntimeError, "retained at"):
+            with self.assertRaisesRegex(RuntimeError, "entries that were not deleted remain at"):
                 helper.delete(request)
         self.assert_outside_preserved()
-        recovery = self.root / request["stage"] / request["payload"]
-        self.assertEqual((recovery / "retained-child/original").read_text(), "original")
+        # The exact selected directory goes back to its own name, never under
+        # the hidden private name; the planted link was not followed.
+        self.assertEqual((self.source / "retained-child/original").read_text(), "original")
+        self.assertTrue((self.source / "child").is_symlink())
+        self.assertFalse((self.root / request["stage"]).exists())
 
     def test_directory_swap_after_open_does_not_redirect_child_removal(self):
         self.source.mkdir()
@@ -141,6 +144,105 @@ class RemoteDeletionTests(unittest.TestCase):
                 helper.delete(request)
         self.assert_outside_preserved()
         self.assertTrue((self.root / request["stage"] / request["payload"]).is_symlink())
+
+    def fail_unlink_of(self, failing_name):
+        real_unlink = os.unlink
+
+        def unlink(name, *args, **kwargs):
+            if name == failing_name:
+                raise PermissionError(1, "Operation not permitted", name)
+            return real_unlink(name, *args, **kwargs)
+
+        helper.capabilities()
+        return mock.patch.object(helper.os, "unlink", side_effect=unlink)
+
+    def test_partial_failure_restores_remaining_entries_to_selected_name(self):
+        self.source.mkdir()
+        (self.source / "sub").mkdir()
+        for name in ("a", "locked", "z"):
+            (self.source / name).write_text(name)
+        (self.source / "sub/inner").write_text("inner")
+        identity = self.source.lstat()
+        request = self.request()
+        with mock.patch.object(helper, "capabilities"), self.fail_unlink_of("locked"):
+            with self.assertRaisesRegex(RuntimeError, "entries that were not deleted remain at"):
+                helper.delete(request)
+        # Traversal order is unspecified: entries after the failure may remain,
+        # but everything that remains is back under the selected name.
+        remaining = set(os.listdir(self.source))
+        self.assertIn("locked", remaining)
+        self.assertLessEqual(remaining, {"a", "locked", "z", "sub"})
+        self.assertEqual((self.source / "locked").read_text(), "locked")
+        restored = self.source.lstat()
+        self.assertEqual((restored.st_dev, restored.st_ino), (identity.st_dev, identity.st_ino))
+        self.assertFalse((self.root / request["stage"]).exists())
+        self.assertEqual(sorted(os.listdir(self.root)), ["outside", "selected"])
+        self.assert_outside_preserved()
+
+    def test_partial_failure_never_replaces_a_new_entry_at_the_selected_name(self):
+        self.source.mkdir()
+        (self.source / "locked").write_text("selected data")
+        request = self.request()
+        real_unlink = os.unlink
+
+        def unlink(name, *args, **kwargs):
+            if name == "locked":
+                self.source.mkdir()
+                (self.source / "newcomer").write_text("new data")
+                raise PermissionError(1, "Operation not permitted", name)
+            return real_unlink(name, *args, **kwargs)
+
+        helper.capabilities()
+        with mock.patch.object(helper, "capabilities"), \
+                mock.patch.object(helper.os, "unlink", side_effect=unlink):
+            with self.assertRaisesRegex(RuntimeError, "retained at"):
+                helper.delete(request)
+        self.assertEqual(os.listdir(self.source), ["newcomer"])
+        recovery = self.root / request["stage"] / request["payload"]
+        self.assertEqual((recovery / "locked").read_text(), "selected data")
+
+    def test_partial_failure_is_retained_without_atomic_noclobber_rename(self):
+        self.source.mkdir()
+        (self.source / "locked").write_text("selected data")
+        request = self.request()
+        with mock.patch.object(helper, "capabilities"), self.fail_unlink_of("locked"), \
+                mock.patch.object(helper, "rename_noreplace", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "no atomic no-clobber rename.*retained at"):
+                helper.delete(request)
+        self.assertFalse(self.source.exists())
+        recovery = self.root / request["stage"] / request["payload"]
+        self.assertEqual((recovery / "locked").read_text(), "selected data")
+
+    def test_platform_noclobber_rename_refuses_existing_destination(self):
+        (self.root / "src").write_text("moving")
+        (self.root / "dst").write_text("existing")
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(FileExistsError):
+                helper.rename_noreplace(directory, "src", directory, "dst")
+            self.assertTrue(helper.rename_noreplace(directory, "src", directory, "moved"))
+        finally:
+            os.close(directory)
+        self.assertEqual((self.root / "dst").read_text(), "existing")
+        self.assertEqual((self.root / "moved").read_text(), "moving")
+
+    def test_failure_before_isolation_removes_private_directory(self):
+        self.source.write_text("original")
+        request = self.request()
+        self.source.write_text("new and different content")
+        with self.assertRaisesRegex(RuntimeError, "Source changed after SFTP"):
+            helper.delete(request)
+        self.assertFalse((self.root / request["stage"]).exists())
+        self.assertEqual(self.source.read_text(), "new and different content")
+
+    def test_wrong_namespace_proof_leaves_private_directory_untouched(self):
+        self.source.mkdir()
+        request = self.request()
+        request["proof"] = "0" * len(request["proof"])
+        with self.assertRaisesRegex(RuntimeError, "namespaces"):
+            helper.delete(request)
+        stage = self.root / request["stage"]
+        self.assertEqual(os.listdir(stage), [request["proof_name"]])
 
     def test_wrong_namespace_proof_never_moves_source(self):
         self.source.mkdir()

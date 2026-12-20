@@ -362,8 +362,8 @@ impl CryptoCliMode {
 
     fn usage(self) -> &'static str {
         match self {
-            Self::Encrypt => "cokacdir --encrypt <DIR>",
-            Self::Decrypt => "cokacdir --decrypt <DIR>",
+            Self::Encrypt => "cokacdir --encrypt <DIR | FILE...> [--json]",
+            Self::Decrypt => "cokacdir --decrypt <DIR | FILE...> [--json]",
         }
     }
 
@@ -383,35 +383,151 @@ impl CryptoCliMode {
 }
 
 /// Parse an exclusive crypto command from the complete argument list after argv[0].
+#[derive(Debug, PartialEq, Eq)]
+struct CryptoCliArgs {
+    /// One directory (every eligible file in it), or files of one directory.
+    targets: Vec<std::path::PathBuf>,
+    /// Print one JSON event per line on stdout, with byte-level progress.
+    json: bool,
+}
+
 fn parse_crypto_cli_directory(
     mode: CryptoCliMode,
     args: &[String],
-) -> Result<std::path::PathBuf, String> {
+) -> Result<CryptoCliArgs, String> {
     let Some((flag, operands)) = args.split_first() else {
-        return Err(format!("{} requires <DIR>", mode.flag()));
+        return Err(format!("{} requires <DIR> or <FILE>...", mode.flag()));
     };
     if flag != mode.flag() {
         return Err(format!("{} must be the first argument", mode.flag()));
     }
 
-    let mut directory = None;
+    let mut targets = Vec::new();
+    let mut json = false;
 
     for arg in operands {
         match arg.as_str() {
+            "--json" => {
+                if json {
+                    return Err(format!("--json given more than once for {}", mode.flag()));
+                }
+                json = true;
+            }
             option if option.starts_with('-') => {
                 return Err(format!("unknown {} option: {option}", mode.flag()));
             }
-            path => {
-                if directory.is_some() {
-                    return Err(format!("{} accepts exactly one directory", mode.flag()));
-                }
-                directory = Some(std::path::PathBuf::from(path));
-            }
+            path => targets.push(std::path::PathBuf::from(path)),
         }
     }
 
-    directory.ok_or_else(|| format!("{} requires <DIR>", mode.flag()))
+    if targets.is_empty() {
+        return Err(format!("{} requires <DIR> or <FILE>...", mode.flag()));
+    }
+    Ok(CryptoCliArgs { targets, json })
 }
+
+/// What a crypto command works on.
+#[derive(Debug, PartialEq, Eq)]
+enum CryptoTarget {
+    /// Every eligible file of the directory (Shift+E / Shift+D in the TUI).
+    Directory(std::path::PathBuf),
+    /// The named files of one directory: files to encrypt, or `.cokacenc`
+    /// chunks whose whole archive groups are decrypted.
+    Files {
+        dir: std::path::PathBuf,
+        names: Vec<String>,
+    },
+}
+
+impl CryptoTarget {
+    fn dir(&self) -> &std::path::Path {
+        match self {
+            Self::Directory(dir) | Self::Files { dir, .. } => dir,
+        }
+    }
+}
+
+fn resolve_crypto_target(targets: &[std::path::PathBuf]) -> Result<CryptoTarget, String> {
+    if let [only] = targets {
+        let metadata = std::fs::metadata(only)
+            .map_err(|error| format!("cannot access '{}': {error}", only.display()))?;
+        if metadata.is_dir() {
+            return Ok(CryptoTarget::Directory(only.clone()));
+        }
+    }
+    let mut dir: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+    let mut names = Vec::new();
+    for target in targets {
+        let metadata = std::fs::symlink_metadata(target)
+            .map_err(|error| format!("cannot access '{}': {error}", target.display()))?;
+        if metadata.is_dir() {
+            return Err(format!(
+                "'{}' is a directory: give one directory alone, or files",
+                target.display()
+            ));
+        }
+        let name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| *name != "." && *name != "..")
+            .ok_or_else(|| format!("'{}' has no UTF-8 file name", target.display()))?;
+        let parent = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        let canonical = parent
+            .canonicalize()
+            .map_err(|error| format!("cannot access '{}': {error}", parent.display()))?;
+        match &dir {
+            Some((_, first)) if *first != canonical => {
+                return Err("all files must be in the same directory".to_string());
+            }
+            Some(_) => {}
+            None => dir = Some((parent, canonical)),
+        }
+        if names.iter().any(|known: &String| known == name) {
+            return Err(format!("'{}' is given more than once", target.display()));
+        }
+        names.push(name.to_string());
+    }
+    let (dir, _) = dir.expect("targets is not empty");
+    Ok(CryptoTarget::Files { dir, names })
+}
+
+/// SIGTERM / SIGINT / SIGHUP during a crypto command: stop through the
+/// operation's own cancellation, which removes the chunks of the file being
+/// encrypted (or restores the quarantined chunks of the group being
+/// decrypted) and keeps every source, instead of dying half-way.
+static CRYPTO_CLI_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn crypto_cli_on_signal(_signal: libc::c_int) {
+    // Only an atomic store: async-signal-safe.
+    CRYPTO_CLI_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn watch_crypto_cli_stop(cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    #[cfg(unix)]
+    {
+        let handler = crypto_cli_on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: the handler only stores to an atomic.
+            unsafe {
+                libc::signal(signal, handler);
+            }
+        }
+    }
+    std::thread::spawn(move || loop {
+        if CRYPTO_CLI_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+}
+
+/// Exit status of a crypto command that was stopped by a signal.
+const CRYPTO_CLI_CANCELLED_EXIT: i32 = 130;
 
 /// Parse an exclusive content-MD5 command from the complete argument list after argv[0].
 fn parse_content_md5_cli_paths(
@@ -578,12 +694,12 @@ fn run_content_md5_cli(mode: ContentMd5CliMode, paths: &[std::path::PathBuf]) ->
     successful
 }
 
-fn run_crypto_cli(mode: CryptoCliMode, directory: &std::path::Path) -> Result<(), String> {
-    let metadata = std::fs::metadata(directory)
-        .map_err(|error| format!("cannot access directory '{}': {error}", directory.display()))?;
-    if !metadata.is_dir() {
-        return Err(format!("'{}' is not a directory", directory.display()));
-    }
+/// Directory check, key and split size shared by both CLI output modes.
+fn prepare_crypto_cli(
+    mode: CryptoCliMode,
+    targets: &[std::path::PathBuf],
+) -> Result<(CryptoTarget, Vec<u8>, u64), String> {
+    let target = resolve_crypto_target(targets)?;
 
     let key = crate::enc::ensure_key().map_err(|error| format!("key error: {error}"))?;
     let split_size_mb = match mode {
@@ -594,23 +710,67 @@ fn run_crypto_cli(mode: CryptoCliMode, directory: &std::path::Path) -> Result<()
         }
         CryptoCliMode::Decrypt => 0,
     };
+    Ok((target, key, split_size_mb))
+}
+
+/// Run the directory operation on a worker thread. With `detailed`, the
+/// worker also reports byte-level progress (`ProgressMessage::EncDetail`).
+fn spawn_crypto_cli_worker(
+    mode: CryptoCliMode,
+    target: CryptoTarget,
+    key: Vec<u8>,
+    split_size_mb: u64,
+    detailed: bool,
+) -> (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<crate::services::file_ops::ProgressMessage>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let directory = directory.to_path_buf();
-
-    let worker = std::thread::spawn(move || match mode {
-        CryptoCliMode::Encrypt => crate::enc::pack_directory_with_progress(
-            &directory,
-            &key,
-            tx,
-            cancel_flag,
-            split_size_mb,
-            true,
-        ),
-        CryptoCliMode::Decrypt => {
-            crate::enc::unpack_directory_with_progress(&directory, &key, tx, cancel_flag)
+    watch_crypto_cli_stop(cancel_flag.clone());
+    let worker_cancel = cancel_flag.clone();
+    let worker = std::thread::spawn(move || {
+        let _tracker = detailed.then(|| crate::enc::progress::install(tx.clone()));
+        let cancel_flag = worker_cancel;
+        match (mode, target) {
+            (CryptoCliMode::Encrypt, CryptoTarget::Directory(dir)) => {
+                crate::enc::pack_directory_with_progress(&dir, &key, tx, cancel_flag, split_size_mb, true)
+            }
+            (CryptoCliMode::Encrypt, CryptoTarget::Files { dir, names }) => {
+                crate::enc::pack_files_with_progress(
+                    &dir,
+                    &names,
+                    &key,
+                    tx,
+                    cancel_flag,
+                    split_size_mb,
+                    true,
+                )
+            }
+            (CryptoCliMode::Decrypt, CryptoTarget::Directory(dir)) => {
+                crate::enc::unpack_directory_with_progress(&dir, &key, tx, cancel_flag)
+            }
+            (CryptoCliMode::Decrypt, CryptoTarget::Files { dir, names }) => {
+                crate::enc::unpack_files_with_progress(&dir, &names, &key, tx, cancel_flag)
+            }
         }
     });
+    (worker, rx, cancel_flag)
+}
+
+/// How a crypto command ended when it did not fail.
+#[derive(Debug, PartialEq, Eq)]
+enum CryptoCliEnd {
+    Done,
+    /// Stopped by SIGTERM/SIGINT/SIGHUP; what was finished stays finished.
+    Cancelled,
+}
+
+fn run_crypto_cli(mode: CryptoCliMode, targets: &[std::path::PathBuf]) -> Result<CryptoCliEnd, String> {
+    let (target, key, split_size_mb) = prepare_crypto_cli(mode, targets)?;
+    let (worker, rx, cancel_flag) =
+        spawn_crypto_cli_worker(mode, target, key, split_size_mb, false);
 
     let mut completed = None;
     for message in rx {
@@ -646,6 +806,15 @@ fn run_crypto_cli(mode: CryptoCliMode, directory: &std::path::Path) -> Result<()
 
     let (success, failure) =
         completed.ok_or_else(|| format!("{} ended without a result", mode.operation_name()))?;
+    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        // Completion counts the cancellation itself as one failure.
+        eprintln!(
+            "{} cancelled: {success} succeeded, {} failed",
+            mode.operation_name(),
+            failure.saturating_sub(1)
+        );
+        return Ok(CryptoCliEnd::Cancelled);
+    }
     if failure > 0 {
         return Err(format!(
             "{} failed: {success} succeeded, {failure} failed",
@@ -657,7 +826,142 @@ fn run_crypto_cli(mode: CryptoCliMode, directory: &std::path::Path) -> Result<()
         "{} complete: {success} succeeded, {failure} failed",
         mode.operation_name()
     );
-    Ok(())
+    Ok(CryptoCliEnd::Done)
+}
+
+/// `--encrypt/--decrypt <DIR | FILE...> --json`: one JSON object per line on stdout,
+/// for programs that drive the operation and draw its progress.
+///
+/// Events (`"v": 1`): `start`, `file`, `progress` (per phase, with the file's
+/// and the run's totals), `recheck`, `file_done`, `error`, `warning`, `done`,
+/// and `fatal` when the run cannot start or finish. `file_done` and `error`
+/// carry the `index` of the file's `file` event. Byte totals are estimates
+/// that may be corrected while the run goes on; `*_done` never exceeds
+/// `*_total`. A file split into chunks alternates between `encrypting` and
+/// `verifying` chunk by chunk; each phase's own counters only grow. `done`
+/// carries `cancelled`: SIGTERM/SIGINT/SIGHUP stop the run safely (exit 130). Exit status is the same as without `--json`. A reader that goes
+/// away does not stop the operation: write errors on stdout are ignored.
+fn run_crypto_cli_json(
+    mode: CryptoCliMode,
+    targets: &[std::path::PathBuf],
+) -> Result<CryptoCliEnd, String> {
+    use crate::enc::progress::EncProgress;
+    use crate::services::file_ops::ProgressMessage;
+    use std::io::Write;
+
+    let op = match mode {
+        CryptoCliMode::Encrypt => "encrypt",
+        CryptoCliMode::Decrypt => "decrypt",
+    };
+    let emit = |mut event: serde_json::Value| {
+        event["v"] = serde_json::json!(1);
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{}", event).and_then(|()| stdout.flush());
+    };
+    let fatal = |message: String| {
+        emit(serde_json::json!({"event": "fatal", "op": op, "message": message}));
+        message
+    };
+
+    let (target, key, split_size_mb) = prepare_crypto_cli(mode, targets).map_err(fatal)?;
+    let directory = target.dir().to_path_buf();
+    let (worker, rx, cancel_flag) = spawn_crypto_cli_worker(mode, target, key, split_size_mb, true);
+    let cancelled = || cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
+
+    let mut completed = None;
+    let mut started = false;
+    // The file of the last `file` event: `file_done`/`error` carry its index,
+    // since their own name differs for decryption (original name vs. group).
+    let mut current: Option<usize> = None;
+    for message in rx {
+        match message {
+            ProgressMessage::EncDetail(EncProgress::Run { files, bytes, work_total }) => {
+                started = true;
+                emit(serde_json::json!({
+                    "event": "start", "op": op, "dir": directory.to_string_lossy(),
+                    "files": files, "bytes": bytes, "work_total": work_total,
+                }));
+            }
+            ProgressMessage::EncDetail(EncProgress::File { index, name, bytes, work_total }) => {
+                current = Some(index);
+                emit(serde_json::json!({
+                    "event": "file", "index": index, "name": name,
+                    "bytes": bytes, "work_total": work_total,
+                }));
+            }
+            ProgressMessage::EncDetail(EncProgress::Work {
+                phase,
+                phase_done,
+                phase_total,
+                file_done,
+                file_total,
+                all_done,
+                all_total,
+            }) => {
+                emit(serde_json::json!({
+                    "event": "progress", "phase": phase.as_str(),
+                    "phase_done": phase_done, "phase_total": phase_total,
+                    "file_done": file_done, "file_total": file_total,
+                    "all_done": all_done, "all_total": all_total,
+                }));
+            }
+            ProgressMessage::EncDetail(EncProgress::Recheck { phase }) => {
+                emit(serde_json::json!({"event": "recheck", "phase": phase.as_str()}));
+            }
+            ProgressMessage::FileCompleted(name) => {
+                emit(serde_json::json!({"event": "file_done", "index": current.take(), "name": name}));
+            }
+            // The run's own "Cancelled" marker: `done` says `cancelled` instead.
+            ProgressMessage::Error(name, message) if name.is_empty() && message == "Cancelled" && cancelled() => {}
+            ProgressMessage::Error(name, message) | ProgressMessage::TerminalError(name, message) => {
+                // An error without a name (e.g. the directory listing) belongs
+                // to no file.
+                let index = if name.is_empty() { None } else { current.take() };
+                emit(serde_json::json!({
+                    "event": "error", "index": index, "name": name, "message": message,
+                }));
+            }
+            ProgressMessage::Warning(name, message) => {
+                emit(serde_json::json!({"event": "warning", "name": name, "message": message}));
+            }
+            ProgressMessage::Completed(success, failure) => {
+                completed = Some((success, failure));
+            }
+            _ => {}
+        }
+    }
+    worker
+        .join()
+        .map_err(|_| fatal(format!("{} worker panicked", mode.operation_name())))?;
+
+    let (success, failure) = completed
+        .ok_or_else(|| fatal(format!("{} ended without a result", mode.operation_name())))?;
+    if !started {
+        // Nothing to do (no eligible files) or the listing failed before the
+        // run began: still announce the run so a reader sees a complete stream.
+        emit(serde_json::json!({
+            "event": "start", "op": op, "dir": directory.to_string_lossy(),
+            "files": 0, "bytes": 0, "work_total": 0,
+        }));
+    }
+    if cancelled() {
+        // Completion counts the cancellation itself as one failure.
+        let failure = failure.saturating_sub(1);
+        emit(serde_json::json!({
+            "event": "done", "succeeded": success, "failed": failure, "cancelled": true,
+        }));
+        return Ok(CryptoCliEnd::Cancelled);
+    }
+    emit(serde_json::json!({
+        "event": "done", "succeeded": success, "failed": failure, "cancelled": false,
+    }));
+    if failure > 0 {
+        return Err(format!(
+            "{} failed: {success} succeeded, {failure} failed",
+            mode.operation_name()
+        ));
+    }
+    Ok(CryptoCliEnd::Done)
 }
 
 fn print_help() {
@@ -679,8 +983,15 @@ fn print_help() {
     println!("    --prompt <TEXT>         Send prompt to AI and print rendered response");
     println!("    --design                Enable theme hot-reload (for theme development)");
     println!("    --base64 <TEXT>         Decode base64 and print (internal use)");
-    println!("    --encrypt <DIR>         Encrypt files; successful originals are removed");
-    println!("    --decrypt <DIR>         Decrypt files; successful .cokacenc inputs are removed");
+    println!("    --encrypt <DIR | FILE...>");
+    println!("                            Encrypt every file of DIR, or the FILEs (one directory);");
+    println!("                            successful originals are removed");
+    println!("    --decrypt <DIR | FILE...>");
+    println!("                            Decrypt every archive of DIR, or the archives of the given");
+    println!("                            .cokacenc chunks; successful .cokacenc inputs are removed");
+    println!("        --json              With --encrypt/--decrypt: one JSON event per line on");
+    println!("                            stdout, including byte progress per phase. SIGTERM or");
+    println!("                            SIGINT stops safely (exit 130)");
     println!("    --md5 <FILE>...         Add content MD5 before each filename's final dot");
     println!("    --md5check <FILE>...    Verify filename MD5 values against file content");
     println!("    --ccserver-token-file <PATH>");
@@ -2881,17 +3192,26 @@ fn main() -> io::Result<()> {
                 } else {
                     CryptoCliMode::Decrypt
                 };
-                let directory = match parse_crypto_cli_directory(mode, &args[1..]) {
-                    Ok(directory) => directory,
+                let parsed = match parse_crypto_cli_directory(mode, &args[1..]) {
+                    Ok(parsed) => parsed,
                     Err(error) => {
                         eprintln!("Error: {error}");
                         eprintln!("Usage: {}", mode.usage());
                         std::process::exit(2);
                     }
                 };
-                if let Err(error) = run_crypto_cli(mode, &directory) {
-                    eprintln!("Error: {error}");
-                    std::process::exit(1);
+                let result = if parsed.json {
+                    run_crypto_cli_json(mode, &parsed.targets)
+                } else {
+                    run_crypto_cli(mode, &parsed.targets)
+                };
+                match result {
+                    Ok(CryptoCliEnd::Done) => {}
+                    Ok(CryptoCliEnd::Cancelled) => std::process::exit(CRYPTO_CLI_CANCELLED_EXIT),
+                    Err(error) => {
+                        eprintln!("Error: {error}");
+                        std::process::exit(1);
+                    }
                 }
                 return Ok(());
             }
@@ -5156,7 +5476,9 @@ mod content_md5_cli_tests {
 
 #[cfg(test)]
 mod crypto_cli_tests {
-    use super::{parse_crypto_cli_directory, CryptoCliMode};
+    use super::{
+        parse_crypto_cli_directory, resolve_crypto_target, CryptoCliArgs, CryptoCliMode, CryptoTarget,
+    };
     use std::path::PathBuf;
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -5167,7 +5489,7 @@ mod crypto_cli_tests {
     fn parses_encrypt_directory() {
         assert_eq!(
             parse_crypto_cli_directory(CryptoCliMode::Encrypt, &args(&["--encrypt", "data"])),
-            Ok(PathBuf::from("data"))
+            Ok(CryptoCliArgs { targets: vec![PathBuf::from("data")], json: false })
         );
     }
 
@@ -5175,8 +5497,55 @@ mod crypto_cli_tests {
     fn parses_decrypt_directory() {
         assert_eq!(
             parse_crypto_cli_directory(CryptoCliMode::Decrypt, &args(&["--decrypt", "archives"])),
-            Ok(PathBuf::from("archives"))
+            Ok(CryptoCliArgs { targets: vec![PathBuf::from("archives")], json: false })
         );
+    }
+
+    #[test]
+    fn parses_several_files() {
+        assert_eq!(
+            parse_crypto_cli_directory(CryptoCliMode::Encrypt, &args(&["--encrypt", "a", "b", "--json"])),
+            Ok(CryptoCliArgs { targets: vec![PathBuf::from("a"), PathBuf::from("b")], json: true })
+        );
+    }
+
+    #[test]
+    fn resolves_one_directory_or_files_of_one_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("a"), "a").unwrap();
+        std::fs::write(root.join("b"), "b").unwrap();
+        std::fs::write(root.join("sub/c"), "c").unwrap();
+
+        assert_eq!(
+            resolve_crypto_target(&[root.to_path_buf()]),
+            Ok(CryptoTarget::Directory(root.to_path_buf()))
+        );
+        assert_eq!(
+            resolve_crypto_target(&[root.join("a"), root.join("b")]),
+            Ok(CryptoTarget::Files { dir: root.to_path_buf(), names: vec!["a".into(), "b".into()] })
+        );
+        // A directory only alone; files only from one directory; each once.
+        assert!(resolve_crypto_target(&[root.join("a"), root.join("sub")]).unwrap_err().contains("directory"));
+        assert!(resolve_crypto_target(&[root.join("a"), root.join("sub/c")]).unwrap_err().contains("same directory"));
+        assert!(resolve_crypto_target(&[root.join("a"), root.join("a")]).unwrap_err().contains("more than once"));
+        assert!(resolve_crypto_target(&[root.join("missing")]).is_err());
+    }
+
+    #[test]
+    fn parses_json_progress_option_on_either_side_of_the_directory() {
+        for given in [&["--encrypt", "data", "--json"][..], &["--encrypt", "--json", "data"][..]] {
+            assert_eq!(
+                parse_crypto_cli_directory(CryptoCliMode::Encrypt, &args(given)),
+                Ok(CryptoCliArgs { targets: vec![PathBuf::from("data")], json: true })
+            );
+        }
+        assert!(parse_crypto_cli_directory(
+            CryptoCliMode::Decrypt,
+            &args(&["--decrypt", "a", "--json", "--json"])
+        )
+        .is_err());
     }
 
     #[test]
@@ -5203,17 +5572,19 @@ mod crypto_cli_tests {
     fn rejects_missing_crypto_directory() {
         let error =
             parse_crypto_cli_directory(CryptoCliMode::Encrypt, &args(&["--encrypt"])).unwrap_err();
-        assert_eq!(error, "--encrypt requires <DIR>");
+        assert_eq!(error, "--encrypt requires <DIR> or <FILE>...");
     }
 
     #[test]
     fn rejects_multiple_crypto_directories() {
-        let error = parse_crypto_cli_directory(
-            CryptoCliMode::Decrypt,
-            &args(&["--decrypt", "first", "second"]),
-        )
-        .unwrap_err();
-        assert_eq!(error, "--decrypt accepts exactly one directory");
+        // Several operands parse (they may be files); directories are only
+        // accepted alone once the filesystem is consulted.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("first")).unwrap();
+        std::fs::create_dir(temp.path().join("second")).unwrap();
+        let error = resolve_crypto_target(&[temp.path().join("first"), temp.path().join("second")])
+            .unwrap_err();
+        assert!(error.contains("is a directory"), "{error}");
     }
 }
 

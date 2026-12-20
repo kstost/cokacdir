@@ -840,6 +840,9 @@ pub enum ProgressMessage {
     TerminalError(String, String),
     /// Operation committed, but durability or recovery-artifact cleanup needs attention.
     Warning(String, String),
+    /// Byte-level progress of an encryption or decryption run. Sent only to a
+    /// caller that installed `crate::enc::progress` (the `--json` CLI).
+    EncDetail(crate::enc::progress::EncProgress),
 }
 
 /// File operation result
@@ -2158,6 +2161,10 @@ fn delete_authorized_tree_after_root_relocation(
         }
         drop(parent_directory);
         entry_index += 1;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_FIRST_TREE_ENTRY_REMOVED.with(|hook| hook.borrow_mut().take()) {
+            hook(root);
+        }
     }
 
     let (root_directory, root_access, _) = open_directory_for_read(root)?;
@@ -3851,6 +3858,14 @@ thread_local! {
     static FORCE_RENAME_NOREPLACE_UNSUPPORTED: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    /// Runs once, with the isolated payload path, right before a selected
+    /// entry is deleted, so tests can force a real mid-deletion failure.
+    static BEFORE_ISOLATED_DELETE: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once, with the relocated tree root, after the first approved
+    /// entry of an authorized tree deletion has been removed.
+    static AFTER_FIRST_TREE_ENTRY_REMOVED: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn rename_noreplace(src: &Path, dest: &Path) -> io::Result<()> {
@@ -8481,23 +8496,31 @@ fn delete_file_detailed_impl(
         let error = restore_staged_directory_after_failure(path, &isolated, path, &expected, error);
         return Err(error_with_staging_cleanup(error, quarantine));
     }
+    let isolated_identity = moved.stable;
     let prepared_file = if moved.is_directory {
         None
     } else {
-        Some(prepare_file_deletion(&isolated, moved.stable).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "Verified selected-file deletion could not be bound: {}. Recovery data remains under '{}'",
-                    error,
-                    quarantine.path.display()
-                ),
-            )
-        })?)
+        match prepare_file_deletion(&isolated, moved.stable) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                drop(moved);
+                return Err(restore_isolated_delete_payload_after_failure(
+                    path,
+                    quarantine,
+                    isolated_identity,
+                    format!("Verified selected-file deletion could not be bound: {}", error),
+                    error.kind(),
+                ));
+            }
+        }
     };
     drop(moved);
     drop(expected);
 
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_ISOLATED_DELETE.with(|hook| hook.borrow_mut().take()) {
+        hook(&isolated);
+    }
     let deletion = match (prepared_file, expected_tree) {
         (None, Some(tree)) => {
             delete_authorized_tree_after_root_relocation(&isolated, tree, "Selected delete target")
@@ -8506,13 +8529,12 @@ fn delete_file_detailed_impl(
         (None, None) => delete_path_unchecked(&isolated),
     };
     if let Err(error) = deletion {
-        return Err(io::Error::new(
+        return Err(restore_isolated_delete_payload_after_failure(
+            path,
+            quarantine,
+            isolated_identity,
+            format!("Could not delete the verified selected entry: {}", error),
             error.kind(),
-            format!(
-                "Could not delete the verified selected entry: {}. Remaining recovery data is preserved under '{}'",
-                error,
-                quarantine.path.display()
-            ),
         ));
     }
     let cleanup_path = quarantine.path.clone();
@@ -8532,6 +8554,101 @@ fn delete_file_detailed_impl(
         ));
     }
     Ok(warnings)
+}
+
+/// A selected entry is isolated under a private hidden directory before it is
+/// deleted. When deletion stops part-way (an entry that cannot be removed, a
+/// concurrent change caught by verification, ...), whatever remains must not
+/// be left under that hidden name, where it would look as if the selected
+/// item had been renamed to a dot-prefixed name.
+///
+/// The remainder is moved back only when the isolated pathname still names
+/// the exact object this operation moved, and only with a no-clobber rename,
+/// so an object created at the original name in the meantime is never
+/// replaced. Otherwise it stays in the private directory and the error names
+/// that recovery location.
+fn restore_isolated_delete_payload_after_failure(
+    original: &Path,
+    quarantine: PrivateStagingDirectory,
+    expected: StablePathIdentity,
+    cause: String,
+    kind: io::ErrorKind,
+) -> io::Error {
+    let isolated = quarantine.payload();
+    if !path_exists_no_follow(&isolated) {
+        // Nothing is left to restore; only the empty private directory.
+        return error_with_staging_cleanup(io::Error::new(kind, cause), quarantine);
+    }
+    let preserved = |detail: String| {
+        operation_error(
+            kind,
+            format!(
+                "{}. {}; the remaining data is preserved under '{}'",
+                cause,
+                detail,
+                quarantine.path.display()
+            ),
+            true,
+        )
+    };
+    match stable_path_identity(&isolated) {
+        Ok(current) if current == expected => {}
+        Ok(_) => {
+            return preserved(
+                "The isolated entry is no longer the object that was selected".to_string(),
+            )
+        }
+        Err(error) => {
+            return preserved(format!(
+                "The isolated entry could not be verified for restore: {}",
+                error
+            ))
+        }
+    }
+    if let Err(error) = rename_noreplace(&isolated, original) {
+        return preserved(format!(
+            "The remaining data could not be moved back to '{}': {}",
+            original.display(),
+            error
+        ));
+    }
+    if !matches!(stable_path_identity(original), Ok(current) if current == expected) {
+        // cleanup removes only the now-empty private directory.
+        let _ = quarantine.cleanup();
+        return operation_error(
+            kind,
+            format!(
+                "{}. The remaining data was moved back to '{}', but the restored entry could not be verified; inspect it manually",
+                cause,
+                original.display()
+            ),
+            true,
+        );
+    }
+    let mut notes = Vec::new();
+    if let Err(error) = sync_parent(original) {
+        notes.push(format!(
+            "directory durability could not be confirmed: {}",
+            error
+        ));
+    }
+    let cleanup_path = quarantine.path.clone();
+    if let Err(error) = quarantine.cleanup() {
+        notes.push(format!(
+            "the empty private directory '{}' could not be removed: {}",
+            cleanup_path.display(),
+            error
+        ));
+    }
+    let mut message = format!(
+        "{}. Entries that were not deleted remain at '{}'",
+        cause,
+        original.display()
+    );
+    if !notes.is_empty() {
+        message.push_str(&format!(" ({})", notes.join("; ")));
+    }
+    io::Error::new(kind, message)
 }
 
 fn delete_path_unchecked(path: &Path) -> io::Result<()> {
@@ -11663,6 +11780,174 @@ mod tests {
         delete_file_detailed_authorized_tree(&selected, &item, &tree).unwrap();
 
         assert!(!selected.exists());
+        cleanup_temp_dir(&temp_dir);
+    }
+
+    fn before_isolated_delete(hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_ISOLATED_DELETE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    fn private_entries(directory: &Path) -> Vec<String> {
+        fs::read_dir(directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".cokacdir-"))
+            .collect()
+    }
+
+    #[test]
+    fn failed_tree_delete_restores_remaining_entries_to_the_selected_name() {
+        let temp_dir = create_temp_dir();
+        let selected = temp_dir.join("selected");
+        fs::create_dir_all(selected.join("nested")).unwrap();
+        fs::write(selected.join("a"), "a").unwrap();
+        fs::write(selected.join("nested/item"), "item").unwrap();
+        let before = stable_path_identity(&selected).unwrap();
+        let item = capture_path_authorization(&selected).unwrap();
+        let tree = capture_tree_authorization(&selected, &item, "test delete").unwrap();
+        // nested/item is removed first (deepest entries go first); then an
+        // unapproved entry appears, so deletion stops part-way at "nested".
+        AFTER_FIRST_TREE_ENTRY_REMOVED.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|root: &Path| {
+                fs::write(root.join("nested/late"), "unapproved").unwrap();
+            }))
+        });
+
+        let error = delete_file_detailed_authorized_tree(&selected, &item, &tree).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("gained an unapproved entry"), "{message}");
+        assert!(message.contains("Entries that were not deleted remain at"), "{message}");
+        assert!(!is_retry_unsafe(&error));
+        assert_eq!(stable_path_identity(&selected).unwrap(), before);
+        assert_eq!(fs::read_to_string(selected.join("nested/late")).unwrap(), "unapproved");
+        assert!(!selected.join("nested/item").exists());
+        assert!(private_entries(&temp_dir).is_empty(), "{:?}", private_entries(&temp_dir));
+        cleanup_temp_dir(&temp_dir);
+    }
+
+    #[test]
+    fn tree_change_caught_after_isolation_restores_the_untouched_tree() {
+        let temp_dir = create_temp_dir();
+        let selected = temp_dir.join("selected");
+        fs::create_dir_all(selected.join("nested")).unwrap();
+        fs::write(selected.join("nested/item"), "item").unwrap();
+        let item = capture_path_authorization(&selected).unwrap();
+        let tree = capture_tree_authorization(&selected, &item, "test delete").unwrap();
+        before_isolated_delete(|isolated| {
+            fs::write(isolated.join("nested/late"), "unapproved").unwrap();
+        });
+
+        let error = delete_file_detailed_authorized_tree(&selected, &item, &tree).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("tree changed while it was isolated"), "{message}");
+        assert!(message.contains("Entries that were not deleted remain at"), "{message}");
+        assert_eq!(fs::read_to_string(selected.join("nested/item")).unwrap(), "item");
+        assert_eq!(fs::read_to_string(selected.join("nested/late")).unwrap(), "unapproved");
+        assert!(private_entries(&temp_dir).is_empty());
+        cleanup_temp_dir(&temp_dir);
+    }
+
+    #[test]
+    fn failed_tree_delete_never_replaces_a_new_entry_at_the_selected_name() {
+        let temp_dir = create_temp_dir();
+        let selected = temp_dir.join("selected");
+        fs::create_dir(&selected).unwrap();
+        fs::write(selected.join("approved"), "approved").unwrap();
+        let item = capture_path_authorization(&selected).unwrap();
+        let tree = capture_tree_authorization(&selected, &item, "test delete").unwrap();
+        let newcomer = selected.clone();
+        before_isolated_delete(move |isolated| {
+            fs::write(isolated.join("late"), "unapproved").unwrap();
+            fs::create_dir(&newcomer).unwrap();
+            fs::write(newcomer.join("newcomer"), "new").unwrap();
+        });
+
+        let error = delete_file_detailed_authorized_tree(&selected, &item, &tree).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("could not be moved back"), "{message}");
+        assert!(message.contains("preserved under"), "{message}");
+        assert!(is_retry_unsafe(&error));
+        let names: Vec<_> = fs::read_dir(&selected)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![OsString::from("newcomer")]);
+        let private = private_entries(&temp_dir);
+        assert_eq!(private.len(), 1, "{private:?}");
+        let payloads: Vec<_> = fs::read_dir(temp_dir.join(&private[0]))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(fs::read_to_string(payloads[0].join("late")).unwrap(), "unapproved");
+        cleanup_temp_dir(&temp_dir);
+    }
+
+    #[test]
+    fn failed_tree_delete_is_preserved_without_atomic_noclobber_rename() {
+        let temp_dir = create_temp_dir();
+        let selected = temp_dir.join("selected");
+        fs::create_dir(&selected).unwrap();
+        fs::write(selected.join("approved"), "approved").unwrap();
+        let item = capture_path_authorization(&selected).unwrap();
+        let tree = capture_tree_authorization(&selected, &item, "test delete").unwrap();
+        before_isolated_delete(|isolated| {
+            fs::write(isolated.join("late"), "unapproved").unwrap();
+        });
+
+        let error = with_unsupported_rename_noreplace(|| {
+            delete_file_detailed_authorized_tree(&selected, &item, &tree).unwrap_err()
+        });
+
+        let message = error.to_string();
+        assert!(message.contains("could not be moved back"), "{message}");
+        assert!(!selected.exists());
+        assert_eq!(private_entries(&temp_dir).len(), 1);
+        cleanup_temp_dir(&temp_dir);
+    }
+
+    #[test]
+    fn failed_delete_never_restores_an_isolated_replacement() {
+        let temp_dir = create_temp_dir();
+        let selected = temp_dir.join("selected");
+        let moved_away = temp_dir.join("moved-away");
+        fs::write(&selected, "confirmed").unwrap();
+        let authorization = capture_path_authorization(&selected).unwrap();
+        let outside = moved_away.clone();
+        before_isolated_delete(move |isolated| {
+            fs::rename(isolated, &outside).unwrap();
+            fs::write(isolated, "replacement").unwrap();
+        });
+
+        let error = delete_file_detailed_authorized(&selected, &authorization).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("no longer the object that was selected"), "{message}");
+        assert!(!selected.exists());
+        assert_eq!(fs::read_to_string(&moved_away).unwrap(), "confirmed");
+        assert_eq!(private_entries(&temp_dir).len(), 1);
+        cleanup_temp_dir(&temp_dir);
+    }
+
+    #[test]
+    fn successful_delete_leaves_no_private_entries() {
+        let temp_dir = create_temp_dir();
+        let selected = temp_dir.join("selected");
+        fs::create_dir_all(selected.join("nested")).unwrap();
+        fs::write(selected.join("nested/item"), "item").unwrap();
+        let item = capture_path_authorization(&selected).unwrap();
+        let tree = capture_tree_authorization(&selected, &item, "test delete").unwrap();
+        delete_file_detailed_authorized_tree(&selected, &item, &tree).unwrap();
+        let file = temp_dir.join("file");
+        fs::write(&file, "x").unwrap();
+        let file_authorization = capture_path_authorization(&file).unwrap();
+        delete_file_detailed_authorized(&file, &file_authorization).unwrap();
+        assert!(!selected.exists() && !file.exists());
+        assert!(private_entries(&temp_dir).is_empty());
         cleanup_temp_dir(&temp_dir);
     }
 

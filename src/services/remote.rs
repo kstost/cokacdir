@@ -1168,6 +1168,44 @@ async fn sftp_verify_private_directory(
     Ok(())
 }
 
+/// Remove a deletion stage that the helper never used: only the proof file
+/// this process created may be inside, and the directory must still be the
+/// one created for this operation.
+async fn sftp_remove_unused_delete_stage(
+    sftp: &RusshSftpSession,
+    stage_path: &str,
+    stage_identity: RemotePrivateDirectoryIdentity,
+    proof_path: &str,
+) -> Result<(), String> {
+    sftp_verify_private_directory(sftp, stage_path, stage_identity).await?;
+    if let Ok(metadata) = sftp.symlink_metadata(proof_path).await {
+        if !metadata.is_regular() || metadata.is_symlink() {
+            return Err(format!("unexpected entry at '{proof_path}'"));
+        }
+        sftp.remove_file(proof_path)
+            .await
+            .map_err(|error| format!("cannot remove '{proof_path}': {error}"))?;
+    }
+    sftp_verify_private_directory(sftp, stage_path, stage_identity).await?;
+    if !sftp_directory_is_empty(sftp, stage_path).await? {
+        return Err("it is not empty".to_string());
+    }
+    sftp.remove_dir(stage_path)
+        .await
+        .map_err(|error| format!("cannot remove it: {error}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Forces the deletion operation to fail right after its private stage
+    /// was created and before any proof was written.
+    static FAIL_BEFORE_DELETE_PROOF: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// Forces the same failure after the proof file was written.
+    static FAIL_AFTER_DELETE_PROOF: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 async fn sftp_directory_is_empty(sftp: &RusshSftpSession, path: &str) -> Result<bool, String> {
     let entries = sftp
         .read_dir(path)
@@ -1619,8 +1657,13 @@ impl SftpSession {
             let proof_name = format!("proof-{:032x}", rand::random::<u128>());
             let payload_name = format!("entry-{:032x}", rand::random::<u128>());
             let proof = format!("{:032x}{:032x}", rand::random::<u128>(), rand::random::<u128>());
+            let proof_path = remote_child_path(&stage_path, &proof_name);
+            let mut helper_started = false;
             let operation = async {
-                let proof_path = remote_child_path(&stage_path, &proof_name);
+                #[cfg(test)]
+                if let Some(error) = FAIL_BEFORE_DELETE_PROOF.with(|slot| slot.borrow_mut().take()) {
+                    return Err(error);
+                }
                 let mut file = sftp.open_with_flags(&proof_path, remote_create_file_flags()).await
                     .map_err(|error| format!("Cannot create deletion namespace proof: {error}"))?;
                 let mut private_attrs = russh_sftp::protocol::FileAttributes::empty();
@@ -1631,6 +1674,10 @@ impl SftpSession {
                     .map_err(|error| format!("Cannot write deletion namespace proof: {error}"))?;
                 file.flush().await.map_err(|error| format!("Cannot flush deletion proof: {error}"))?;
                 file.shutdown().await.map_err(|error| format!("Cannot close deletion proof: {error}"))?;
+                #[cfg(test)]
+                if let Some(error) = FAIL_AFTER_DELETE_PROOF.with(|slot| slot.borrow_mut().take()) {
+                    return Err(error);
+                }
                 sftp_verify_staging_parent_identity(sftp, &parent, parent_identity).await?;
                 sftp_verify_private_directory(sftp, &stage_path, stage_identity).await?;
                 let request = serde_json::json!({
@@ -1646,11 +1693,38 @@ impl SftpSession {
                         "permissions": metadata.permissions,
                     },
                 });
+                helper_started = true;
                 run_remote_delete_helper(ssh, &request).await
             }.await;
-            operation.map_err(|error| format!(
-                "{error}; inspect private recovery directory '{stage_path}'. No pathname-based recursive cleanup was attempted"
-            ))
+            match operation {
+                Ok(()) => Ok(()),
+                // Nothing was moved before the helper ran. The private
+                // directory holds at most this operation's own proof file, so
+                // it is removed after its identity is re-verified. An error or
+                // uncertain response from the helper itself is never cleaned
+                // up here by pathname.
+                Err(error) if !helper_started => {
+                    match sftp_remove_unused_delete_stage(sftp, &stage_path, stage_identity, &proof_path).await {
+                        Ok(()) => Err(error),
+                        Err(cleanup_error) => Err(format!(
+                            "{error}; the unused private directory '{stage_path}' could not be removed: {cleanup_error}"
+                        )),
+                    }
+                }
+                // A failed helper restores the remaining entries to the
+                // selected name and removes its private directory when it can;
+                // point at the hidden directory only if it is still there.
+                Err(error)
+                    if !error.contains("retained at")
+                        && !error.contains("could not be removed")
+                        && sftp.symlink_metadata(&stage_path).await.is_err() =>
+                {
+                    Err(error)
+                }
+                Err(error) => Err(format!(
+                    "{error}; inspect private recovery directory '{stage_path}'. No pathname-based recursive cleanup was attempted"
+                )),
+            }
         })
     }
 

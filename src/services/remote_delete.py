@@ -6,10 +6,14 @@ All subsequent traversal and removal use open directory descriptors.
 """
 
 import base64
+import errno
 import json
 import os
 import stat
 import sys
+
+RENAME_NOREPLACE_LINUX = 1
+RENAME_EXCL_DARWIN = 0x00000004
 
 
 def capabilities():
@@ -91,6 +95,60 @@ def remove_tree(parent, name):
             os.close(directory)
 
 
+def rename_noreplace(src_dir, src_name, dst_dir, dst_name):
+    """Directory-relative rename that never replaces an existing entry.
+
+    Returns False when this platform offers no atomic no-clobber rename; the
+    caller then keeps the data where it is instead of risking a replacement.
+    """
+    try:
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+    except Exception:
+        return False
+    src = os.fsencode(src_name)
+    dst = os.fsencode(dst_name)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        function, flags = libc.renameat2, RENAME_NOREPLACE_LINUX
+    elif sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        function, flags = libc.renameatx_np, RENAME_EXCL_DARWIN
+    else:
+        return False
+    function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                         ctypes.c_char_p, ctypes.c_uint]
+    function.restype = ctypes.c_int
+    if function(src_dir, src, dst_dir, dst, flags) == 0:
+        return True
+    error = ctypes.get_errno()
+    if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP,
+                 getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+        return False
+    raise OSError(error, os.strerror(error))
+
+
+def restore_remaining(parent, stage, payload_name, name, before):
+    """Move whatever a failed deletion left back to the selected name.
+
+    The private stage name is hidden; leaving the remainder there makes the
+    selected entry look renamed to a dot-prefixed name. Restore only the exact
+    object that was isolated and never replace an entry at the original name.
+    Returns a description of where the remaining data is.
+    """
+    try:
+        current = lstat(stage, payload_name)
+    except FileNotFoundError:
+        return None
+    if identity(current) != identity(before):
+        return "the isolated entry is no longer the selected object"
+    try:
+        if not rename_noreplace(stage, payload_name, parent, name):
+            return "this server has no atomic no-clobber rename to restore it"
+    except OSError as error:
+        return "it could not be moved back: " + str(error)
+    return ""
+
+
 def delete(request):
     capabilities()
     if request.get("probe") is True:
@@ -104,6 +162,7 @@ def delete(request):
     parent = os.open(request["parent"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     stage = None
     isolated = False
+    namespace_verified = False
     try:
         stage_metadata = lstat(parent, stage_name)
         stage = open_directory(parent, stage_name, stage_metadata)
@@ -122,6 +181,7 @@ def delete(request):
             os.close(proof)
         if set(os.listdir(stage)) != {proof_name}:
             raise RuntimeError("Private deletion directory contains unexpected entries")
+        namespace_verified = True
 
         # Capture the exact source through the parent matched by the proof.
         before = lstat(parent, name)
@@ -149,10 +209,35 @@ def delete(request):
             raise RuntimeError("Deletion completed but its private directory moved")
         os.rmdir(stage_name, dir_fd=parent)
     except BaseException as error:
+        outcome = None
         if isolated:
+            try:
+                outcome = restore_remaining(parent, stage, payload_name, name, before)
+            except BaseException as restore_error:
+                outcome = "restore failed: " + str(restore_error)
+        if outcome:
+            # Data is still inside the private directory: keep it intact.
             recovery = os.path.join(request["parent"], stage_name, payload_name)
-            raise RuntimeError(str(error) + "; remaining data retained at " + repr(recovery)) from error
-        raise
+            raise RuntimeError(str(error) + "; " + outcome + "; remaining data retained at "
+                               + repr(recovery)) from error
+        message = str(error)
+        if outcome == "":
+            message += ("; entries that were not deleted remain at "
+                        + repr(os.path.join(request["parent"], name)))
+        # Nothing of the selected entry is in the private directory any more,
+        # so remove its proof and the directory itself, through the same bound
+        # descriptors as the success path. rmdir refuses a non-empty directory.
+        # Only a directory proven to be this operation's own is touched.
+        if namespace_verified:
+            try:
+                if identity(lstat(stage, proof_name)) == identity(proof_metadata):
+                    os.unlink(proof_name, dir_fd=stage)
+                if identity(lstat(parent, stage_name)) == identity(stage_metadata):
+                    os.rmdir(stage_name, dir_fd=parent)
+            except OSError as cleanup_error:
+                message += ("; the private directory " + repr(stage_name)
+                            + " could not be removed: " + str(cleanup_error))
+        raise RuntimeError(message) from error
     finally:
         if stage is not None:
             os.close(stage)

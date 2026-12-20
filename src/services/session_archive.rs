@@ -1171,6 +1171,22 @@ where
             ),
             _ => None,
         };
+        // A paginated Codex thread continues earlier rollout segments; its
+        // conversation is those earlier ranges followed by this file.
+        let source_bytes = match (provider, source_bytes) {
+            ("codex", Some(bytes)) => match crate::services::codex::codex_history_prefix(source_path) {
+                Ok(mut prefix) if !prefix.is_empty() => {
+                    prefix.extend_from_slice(&bytes);
+                    Some(prefix)
+                }
+                Ok(_) => Some(bytes),
+                Err(error) => {
+                    dbg(&format!("[archive] earlier Codex history unavailable: {error}"));
+                    Some(bytes)
+                }
+            },
+            (_, bytes) => bytes,
+        };
         let parse_result = match provider {
             "claude" => parse_claude(
                 std::io::Cursor::new(source_bytes.as_deref().unwrap_or_default()),

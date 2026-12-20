@@ -18417,39 +18417,11 @@ fn find_session_by_title(path: &Path, name_lower: &str) -> Option<ResolvedSessio
     }
 }
 
-/// Codex: recursively scan `~/.codex/sessions/` for a JSONL whose filename contains the UUID.
+/// Codex: the rollout Codex currently appends to for this thread (the
+/// newest segment of a paginated thread; earlier segments are read through
+/// its `history_base` when the conversation is parsed).
 fn resolve_codex_by_id(session_id: &str) -> Option<ResolvedSession> {
-    let sessions_dir = crate::services::codex::codex_home_dir()?.join("sessions");
-    if !sessions_dir.is_dir() {
-        return None;
-    }
-    let suffix = format!("{}.jsonl", session_id);
-    let mut pending = vec![sessions_dir];
-    let mut jsonl_path = None;
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                pending.push(entry.path());
-            } else if ft.is_file() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(&suffix) {
-                        jsonl_path = Some(entry.path());
-                        break;
-                    }
-                }
-            }
-        }
-        if jsonl_path.is_some() {
-            break;
-        }
-    }
-    let jsonl_path = jsonl_path?;
+    let jsonl_path = crate::services::codex::find_codex_rollout(session_id).ok()?;
     let cwd = extract_cwd_from_jsonl(&jsonl_path)?;
     Some(ResolvedSession {
         cwd,
@@ -19071,19 +19043,13 @@ fn find_latest_codex_by_cwd(canonical_path: &str) -> Option<ResolvedSession> {
         &mut best_path,
         &mut best_time,
     );
-    let jsonl_path = best_path?;
-    // Extract UUID from filename tail (last 36 chars of stem)
-    let session_id = {
-        let stem = jsonl_path.file_stem()?.to_str()?;
-        if stem.len() < 36 {
-            return None;
-        }
-        let candidate = &stem[stem.len() - 36..];
-        if !is_uuid(candidate) {
-            return None;
-        }
-        candidate.to_string()
-    };
+    let best_path = best_path?;
+    // The thread id is recorded in `session_meta`. The file name ends with it
+    // only for the first segment; later segments of a paginated thread end
+    // with their own segment id (`<thread>_<segment>.jsonl`).
+    let session_id = crate::services::codex::codex_rollout_session_id(&best_path)?;
+    let jsonl_path =
+        crate::services::codex::find_codex_rollout(&session_id).unwrap_or(best_path);
     Some(ResolvedSession {
         cwd: canonical_path.to_string(),
         jsonl_path,
@@ -19341,9 +19307,14 @@ fn parse_claude_jsonl(jsonl_path: &Path, session_id: &str, cwd: &str) -> Option<
 
 /// Parse a Codex CLI JSONL file into cokacdir SessionData.
 fn parse_codex_jsonl(jsonl_path: &Path, session_id: &str, cwd: &str) -> Option<SessionData> {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     let file = fs::File::open(jsonl_path).ok()?;
-    let reader = BufReader::new(file);
+    // Earlier segments of a paginated thread come first.
+    let prefix = crate::services::codex::codex_history_prefix(jsonl_path).unwrap_or_else(|error| {
+        msg_debug(&format!("[parse_codex_jsonl] earlier history unavailable: {error}"));
+        Vec::new()
+    });
+    let reader = BufReader::new(std::io::Cursor::new(prefix).chain(file));
     let history = codex_rollout_history(reader.lines().flatten());
 
     if history.is_empty() {

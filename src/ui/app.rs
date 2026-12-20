@@ -2115,6 +2115,9 @@ impl FileOperationProgress {
                                     format!("{name}: {warning}")
                                 });
                             }
+                            // Only the `--json` CLI asks for byte-level
+                            // encryption progress; this dialog never does.
+                            ProgressMessage::EncDetail(_) => {}
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => {

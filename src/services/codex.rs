@@ -663,8 +663,34 @@ fn find_codex_rollout_from_state(session_id: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Whether `name` is a rollout file of `session_id`: the first segment
+/// `rollout-<ts>-<id>.jsonl`, or a later segment of a paginated thread
+/// `rollout-<ts>-<id>_<segment-id>.jsonl`.
+fn is_codex_rollout_name_for(name: &str, session_id: &str) -> bool {
+    if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
+        return false;
+    }
+    if name.ends_with(&format!("-{}.jsonl", session_id)) {
+        return true;
+    }
+    let marker = format!("-{}_", session_id);
+    name.find(&marker).is_some_and(|start| {
+        let segment = &name[start + marker.len()..name.len() - ".jsonl".len()];
+        is_uuid_text(segment)
+    })
+}
+
+/// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in hexadecimal, as Codex names
+/// thread and segment ids.
+fn is_uuid_text(text: &str) -> bool {
+    text.len() == 36
+        && text.char_indices().all(|(index, c)| match index {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 fn collect_codex_rollouts(dir: &Path, session_id: &str, out: &mut Vec<(u64, PathBuf)>) {
-    let exact_suffix = format!("-{}.jsonl", session_id);
     let mut pending = vec![dir.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -686,7 +712,7 @@ fn collect_codex_rollouts(dir: &Path, session_id: &str, out: &mut Vec<(u64, Path
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.ends_with(&exact_suffix) {
+            if !is_codex_rollout_name_for(name, session_id) {
                 continue;
             }
             let mtime = entry
@@ -709,10 +735,155 @@ fn find_codex_rollout_by_scan(session_id: &str) -> Option<PathBuf> {
     matches.into_iter().map(|(_, path)| path).next()
 }
 
-fn find_codex_rollout(session_id: &str) -> Result<PathBuf, String> {
+/// The rollout file Codex currently appends to for `session_id`. For a
+/// paginated thread this is the newest segment; earlier conversation is
+/// reached through its `history_base` (see `codex_history_prefix`).
+pub(crate) fn find_codex_rollout(session_id: &str) -> Result<PathBuf, String> {
     find_codex_rollout_from_state(session_id)
         .or_else(|| find_codex_rollout_by_scan(session_id))
         .ok_or_else(|| format!("Codex rollout not found for session {}", session_id))
+}
+
+/// Read a rollout's first line (its `session_meta`) as JSON.
+fn read_codex_session_meta(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = Vec::new();
+    std::io::BufReader::new(file)
+        .take(64 * 1024 * 1024)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let value: Value = serde_json::from_slice(&line).ok()?;
+    if value.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+        return None;
+    }
+    value.get("payload")?.as_object().cloned()
+}
+
+/// The session id recorded in a rollout's `session_meta`. Unlike the file
+/// name, this is the thread id for every segment of a paginated thread.
+pub(crate) fn codex_rollout_session_id(path: &Path) -> Option<String> {
+    let meta = read_codex_session_meta(path)?;
+    let id = meta.get("id").and_then(|v| v.as_str())?;
+    crate::services::process::is_valid_session_id(id).then(|| id.to_string())
+}
+
+fn codex_rollout_is_paginated(path: &Path) -> bool {
+    read_codex_session_meta(path)
+        .and_then(|meta| meta.get("history_mode").and_then(|v| v.as_str()).map(|m| m == "paginated"))
+        .unwrap_or(false)
+}
+
+/// Find the rollout file of one history segment (a paginated thread names
+/// later segments `rollout-<ts>-<thread>_<segment>.jsonl`; the first segment
+/// carries the thread id itself).
+fn find_codex_segment_file(files: &[PathBuf], segment_id: &str) -> Option<PathBuf> {
+    let later = format!("_{}.jsonl", segment_id);
+    let first = format!("-{}.jsonl", segment_id);
+    files
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rollout-") && (n.ends_with(&later) || n.ends_with(&first)))
+        })
+        .cloned()
+}
+
+fn collect_all_codex_rollout_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            } else if file_type.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    files
+}
+
+/// Conversation recorded before `head` in a paginated thread.
+///
+/// Codex 0.17x stores a thread as a chain of rollout segments: when a thread
+/// continues (or is rewound or forked), a new segment file starts with a
+/// `session_meta.history_base` of `{thread_id: <earlier segment>,
+/// end_byte_offset}`, and the thread's history is the earlier segment up to
+/// that byte offset followed by the new segment. The returned bytes are those
+/// earlier ranges, oldest first, so `prefix + head` is the whole current
+/// conversation. Empty for a rollout without `history_base`.
+pub(crate) fn codex_history_prefix(head: &Path) -> Result<Vec<u8>, String> {
+    let has_base = read_codex_session_meta(head)
+        .and_then(|meta| meta.get("history_base").cloned())
+        .is_some_and(|base| !base.is_null());
+    if !has_base {
+        return Ok(Vec::new());
+    }
+    let root = codex_home_dir()
+        .ok_or_else(|| "Cannot locate the Codex home directory".to_string())?
+        .join("sessions");
+    codex_history_prefix_in(&root, head)
+}
+
+fn codex_history_prefix_in(sessions_root: &Path, head: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let Some(base) = read_codex_session_meta(head).and_then(|meta| meta.get("history_base").cloned())
+    else {
+        return Ok(Vec::new());
+    };
+    let files = collect_all_codex_rollout_files(sessions_root);
+    let mut ranges: Vec<(PathBuf, u64)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut next = Some(base);
+    while let Some(base) = next.take() {
+        if base.is_null() {
+            break;
+        }
+        let segment = base
+            .get("thread_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Codex history_base has no thread_id".to_string())?;
+        let end = base
+            .get("end_byte_offset")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "Codex history_base has no end_byte_offset".to_string())?;
+        if !seen.insert(segment.to_string()) || ranges.len() > 4096 {
+            return Err(format!("Codex history chain repeats segment {}", segment));
+        }
+        let path = find_codex_segment_file(&files, segment)
+            .ok_or_else(|| format!("Codex history segment {} not found", segment))?;
+        next = read_codex_session_meta(&path).and_then(|meta| meta.get("history_base").cloned());
+        ranges.push((path, end));
+    }
+    let mut prefix = Vec::new();
+    for (path, end) in ranges.iter().rev() {
+        if prefix.len() as u64 + end > MAX_CODEX_ROLLOUT_BYTES {
+            return Err("Codex history exceeds the rollout safety limit".to_string());
+        }
+        let start = prefix.len();
+        std::fs::File::open(path)
+            .map_err(|e| format!("Failed to open Codex history segment {}: {}", path.display(), e))?
+            .take(*end)
+            .read_to_end(&mut prefix)
+            .map_err(|e| format!("Failed to read Codex history segment {}: {}", path.display(), e))?;
+        let read = (prefix.len() - start) as u64;
+        if read != *end || (*end > 0 && prefix.last() != Some(&b'\n')) {
+            return Err(format!(
+                "Codex history segment {} does not end at a record boundary at byte {}",
+                path.display(),
+                end
+            ));
+        }
+    }
+    Ok(prefix)
 }
 
 const MAX_CODEX_ROLLOUT_BYTES: u64 = 512 * 1024 * 1024;
@@ -1179,6 +1350,126 @@ fn clone_codex_session_raw(
     Ok((new_session_id, target, state_5_path))
 }
 
+const CODEX_APP_SERVER_FORK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Fork a thread through Codex's own app server (`thread/fork`).
+///
+/// A paginated thread cannot be cloned by copying its rollout: its history
+/// spans several segment files linked by `history_base`, and Codex indexes it
+/// in `thread_history_1.sqlite`. Measured with Codex 0.179.0: a copied
+/// rollout showed 2 of 11 turns (0 of 14 for a single-segment thread), while
+/// `thread/fork` kept all of them. Forking needs no model call.
+fn fork_codex_session_with_app_server(
+    codex_bin: &str,
+    source_session_id: &str,
+    working_dir: &str,
+) -> Result<String, String> {
+    use std::io::BufRead;
+    // The fork's cwd is a request parameter; the server itself does not need
+    // to start there (the schedule directory may not exist yet).
+    let mut child = Command::new(codex_bin)
+        .arg("app-server")
+        .env(
+            "PATH",
+            crate::services::claude::enhanced_path_for_bin(codex_bin),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start Codex app-server: {}", e))?;
+    let stdout = child.stdout.take().ok_or("Codex app-server has no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdin = child.stdin.take();
+    let result = (|| -> Result<String, String> {
+        let mut send = |message: Value| -> Result<(), String> {
+            let stdin = stdin.as_mut().ok_or("Codex app-server stdin closed")?;
+            writeln!(stdin, "{}", message)
+                .and_then(|()| stdin.flush())
+                .map_err(|e| format!("Failed to write to Codex app-server: {}", e))
+        };
+        let deadline = std::time::Instant::now() + CODEX_APP_SERVER_FORK_TIMEOUT;
+        let receive = |id: u64| -> Result<Value, String> {
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let line = rx
+                    .recv_timeout(left)
+                    .map_err(|_| "Codex app-server did not answer in time".to_string())?;
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if message.get("id").and_then(|v| v.as_u64()) != Some(id) {
+                    continue;
+                }
+                if let Some(error) = message.get("error") {
+                    return Err(format!("Codex app-server error: {}", error));
+                }
+                return message
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| "Codex app-server reply has no result".to_string());
+            }
+        };
+        send(serde_json::json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"clientInfo": {"name": "cokacdir", "version": env!("CARGO_PKG_VERSION")}},
+        }))?;
+        receive(0)?;
+        send(serde_json::json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+        send(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "thread/fork",
+            "params": {"threadId": source_session_id, "cwd": working_dir, "excludeTurns": true},
+        }))?;
+        let forked = receive(1)?;
+        let id = forked
+            .get("thread")
+            .and_then(|thread| thread.get("id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Codex thread/fork reply has no thread id".to_string())?;
+        if !crate::services::process::is_valid_session_id(id) {
+            return Err(format!("Codex thread/fork returned an invalid id: {}", id));
+        }
+        Ok(id.to_string())
+    })();
+    // Closing stdin lets the server finish and exit on its own; stop it if
+    // it does not.
+    drop(stdin.take());
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < stop_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let new_session_id = result?;
+    find_codex_rollout(&new_session_id).map_err(|e| {
+        format!(
+            "Codex forked session {} but its rollout is not on disk: {}",
+            new_session_id, e
+        )
+    })?;
+    codex_debug_log(&format!(
+        "[session-clone] forked Codex session {} -> {} via app-server",
+        source_session_id, new_session_id
+    ));
+    Ok(new_session_id)
+}
+
 /// Clone a Codex session for a scheduled run and leave the clone on disk.
 /// The scheduled task resumes the returned session id; the source session is
 /// never mutated.
@@ -1188,6 +1479,11 @@ pub fn clone_session_for_schedule(
 ) -> Result<String, String> {
     if !crate::services::process::is_valid_session_id(source_session_id) {
         return Err(format!("Invalid session_id: {}", source_session_id));
+    }
+    let source = find_codex_rollout(source_session_id)?;
+    if codex_rollout_is_paginated(&source) {
+        let codex_bin = get_codex_path().ok_or("Codex CLI not found")?;
+        return fork_codex_session_with_app_server(codex_bin, source_session_id, working_dir);
     }
     let (new_session_id, _, _) = clone_codex_session_raw(source_session_id, working_dir)?;
     Ok(new_session_id)
@@ -2786,6 +3082,93 @@ mod receiver_drop_tests {
 
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, rollout);
+    }
+
+    const THREAD: &str = "01a2724b-0fcd-7b73-a037-53d4907e0719";
+    const SEGMENT_A: &str = "01a27254-f857-70c3-a7b6-9276455fdf7a";
+    const SEGMENT_B: &str = "01a27257-0529-7ae3-b3a0-b9b024f2c57f";
+
+    fn meta_line(base: Option<(&str, usize)>) -> String {
+        let history_base = match base {
+            Some((segment, end)) => serde_json::json!({"thread_id": segment, "end_ordinal_exclusive": 1, "end_byte_offset": end}),
+            None => Value::Null,
+        };
+        serde_json::json!({"type": "session_meta", "payload": {
+            "id": THREAD, "session_id": THREAD, "cwd": "/work", "history_mode": "paginated",
+            "history_base": history_base,
+        }})
+        .to_string()
+            + "\n"
+    }
+
+    fn record(text: &str) -> String {
+        serde_json::json!({"type": "event_msg", "payload": {"type": "note", "text": text}}).to_string() + "\n"
+    }
+
+    #[test]
+    fn rollout_names_of_a_paginated_thread_belong_to_it() {
+        assert!(is_codex_rollout_name_for(&format!("rollout-2026-12-14T11-04-11-{THREAD}.jsonl"), THREAD));
+        assert!(is_codex_rollout_name_for(
+            &format!("rollout-2026-12-14T11-17-15-{THREAD}_{SEGMENT_B}.jsonl"),
+            THREAD
+        ));
+        // A segment id is not the thread id, and an arbitrary suffix is not a segment.
+        assert!(!is_codex_rollout_name_for(
+            &format!("rollout-2026-12-14T11-17-15-{THREAD}_{SEGMENT_B}.jsonl"),
+            SEGMENT_A
+        ));
+        assert!(!is_codex_rollout_name_for(&format!("rollout-2026-12-14T11-17-15-{THREAD}_x.jsonl"), THREAD));
+    }
+
+    #[test]
+    fn paginated_history_follows_history_base_and_skips_abandoned_branches() {
+        let temp = tempfile::tempdir().unwrap();
+        let day = temp.path().join("2026/12/14");
+        std::fs::create_dir_all(&day).unwrap();
+        // First segment: two kept records, then a branch that was abandoned.
+        let first_kept = meta_line(None) + &record("one") + &record("two");
+        let first = first_kept.clone() + &record("abandoned");
+        std::fs::write(day.join(format!("rollout-2026-12-14T11-04-11-{THREAD}.jsonl")), &first).unwrap();
+        // Second segment continues the first up to its kept bytes.
+        let second_kept = meta_line(Some((THREAD, first_kept.len()))) + &record("three");
+        let second = second_kept.clone() + &record("abandoned too");
+        std::fs::write(
+            day.join(format!("rollout-2026-12-14T11-15-00-{THREAD}_{SEGMENT_A}.jsonl")),
+            &second,
+        )
+        .unwrap();
+        // Head continues the second segment.
+        let head_path = day.join(format!("rollout-2026-12-14T11-17-15-{THREAD}_{SEGMENT_B}.jsonl"));
+        std::fs::write(&head_path, meta_line(Some((SEGMENT_A, second_kept.len()))) + &record("four")).unwrap();
+
+        let prefix = codex_history_prefix_in(temp.path(), &head_path).unwrap();
+
+        assert_eq!(String::from_utf8(prefix).unwrap(), first_kept + &second_kept);
+        assert_eq!(codex_rollout_session_id(&head_path).as_deref(), Some(THREAD));
+        assert!(codex_rollout_is_paginated(&head_path));
+    }
+
+    #[test]
+    fn paginated_history_reports_a_missing_or_misaligned_segment() {
+        let temp = tempfile::tempdir().unwrap();
+        let head = temp.path().join(format!("rollout-2026-12-14T11-17-15-{THREAD}_{SEGMENT_B}.jsonl"));
+        std::fs::write(&head, meta_line(Some((SEGMENT_A, 10))) + &record("x")).unwrap();
+        assert!(codex_history_prefix_in(temp.path(), &head).unwrap_err().contains("not found"));
+
+        let base = temp.path().join(format!("rollout-2026-12-14T11-15-00-{THREAD}_{SEGMENT_A}.jsonl"));
+        std::fs::write(&base, meta_line(None) + &record("y")).unwrap();
+        // An offset inside a record must not splice half a line into the history.
+        std::fs::write(&head, meta_line(Some((SEGMENT_A, 5))) + &record("x")).unwrap();
+        assert!(codex_history_prefix_in(temp.path(), &head).unwrap_err().contains("record boundary"));
+    }
+
+    #[test]
+    fn a_rollout_without_history_base_has_no_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let head = temp.path().join(format!("rollout-2026-12-14T11-04-11-{THREAD}.jsonl"));
+        std::fs::write(&head, meta_line(None) + &record("x")).unwrap();
+        assert!(codex_history_prefix_in(temp.path(), &head).unwrap().is_empty());
+        assert!(codex_history_prefix(&head).unwrap().is_empty());
     }
 
     #[test]

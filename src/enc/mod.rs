@@ -1,7 +1,9 @@
 pub mod crypto;
 pub mod error;
 pub mod naming;
+pub mod progress;
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -113,6 +115,78 @@ struct FileInfo {
 /// Hash the exact byte stream delivered to a parser/decryptor. Re-reading the
 /// path afterwards is insufficient because a concurrent same-inode writer may
 /// have changed it between the two reads.
+/// Retries a read that reports end-of-file before the length the file had
+/// when reading started.
+///
+/// Measured on a macOS-hosted virtiofs share under load: right after a file
+/// was written and synced, a read from offset 0 returned 0 bytes although
+/// fstat reported the full size, and the same read a moment later returned
+/// the complete, correct bytes. Without a retry such a transient premature
+/// EOF looks exactly like changed content, so a correctly encrypted file kept
+/// its plaintext source (or a decrypt failed).
+///
+/// Retrying never weakens verification: every caller still compares what was
+/// read against a digest or MD5 recorded independently, so bytes obtained by
+/// a retry are accepted only if they are the expected bytes. A file that
+/// really is shorter simply reaches EOF after the bounded retries.
+struct PrematureEofRetryReader<R> {
+    inner: R,
+    expected_len: u64,
+    position: u64,
+    /// Bytes read count as progress of this phase (see `progress`).
+    phase: Option<progress::EncPhase>,
+}
+
+const PREMATURE_EOF_RETRIES: u32 = 7;
+const PREMATURE_EOF_FIRST_DELAY_MS: u64 = 10;
+
+impl<R> PrematureEofRetryReader<R> {
+    fn new(inner: R, expected_len: u64) -> Self {
+        Self {
+            inner,
+            expected_len,
+            position: 0,
+            phase: None,
+        }
+    }
+
+    fn reporting(mut self, phase: progress::EncPhase) -> Self {
+        self.phase = Some(phase);
+        self
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for PrematureEofRetryReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut retries = 0;
+        loop {
+            let read = self.inner.read(buffer)?;
+            if read > 0 {
+                self.position += read as u64;
+                if let Some(phase) = self.phase {
+                    progress::add(phase, read as u64);
+                }
+                return Ok(read);
+            }
+            if self.position >= self.expected_len || retries >= PREMATURE_EOF_RETRIES {
+                return Ok(0);
+            }
+            // 10, 20, 40, ... ms: about 1.3 s in total before giving up.
+            std::thread::sleep(std::time::Duration::from_millis(
+                PREMATURE_EOF_FIRST_DELAY_MS << retries,
+            ));
+            retries += 1;
+        }
+    }
+}
+
 struct Sha256Reader<R> {
     inner: R,
     hasher: Sha256,
@@ -204,7 +278,10 @@ fn gather_file_info(
 
     let md5 = if use_md5 {
         // Compute MD5 (first pass)
-        let mut reader = BufReader::new(&mut *file);
+        drop_cached_pages(file);
+        let mut reader = BufReader::new(
+            PrematureEofRetryReader::new(&mut *file, size).reporting(progress::EncPhase::Hashing),
+        );
         let mut hasher = Md5::new();
         let mut buf = [0u8; READ_BUF_SIZE];
         loop {
@@ -444,6 +521,49 @@ fn ensure_key_in(home: &Path) -> Result<Vec<u8>, CokacencError> {
     })
 }
 
+// ─── Progress estimates ────────────────────────────────────────────────
+
+/// Upper estimate of one chunk's bytes beyond its plaintext: header with the
+/// original name, encrypted metadata (which repeats the name), and padding.
+fn chunk_overhead_estimate(name_len: u64) -> u64 {
+    512 + 2 * name_len
+}
+
+fn chunk_count(size: u64, split_size: u64) -> u64 {
+    if size == 0 {
+        1
+    } else {
+        (size - 1) / split_size + 1
+    }
+}
+
+/// Bytes each phase of encrypting one file reads. Verification re-reads every
+/// chunk four times (after it is written, after all are written, and twice
+/// around binding the source deletion) and the source twice.
+fn encrypt_phase_totals(size: u64, split_size: u64, name_len: u64, use_md5: bool) -> progress::PhaseTotals {
+    let chunks = chunk_count(size, split_size);
+    let chunk_bytes = size + chunks * chunk_overhead_estimate(name_len);
+    progress::PhaseTotals([
+        if use_md5 { size } else { 0 },
+        size,
+        0,
+        4 * chunk_bytes + 2 * size,
+    ])
+}
+
+/// Bytes each phase of decrypting one archive group reads: the chunks once
+/// to decrypt, then twice to verify them before they are deleted.
+fn decrypt_phase_totals(chunk_bytes: u64) -> progress::PhaseTotals {
+    progress::PhaseTotals([0, 0, chunk_bytes, 2 * chunk_bytes])
+}
+
+/// The original file name stored in a chunk's plaintext header.
+fn chunk_header_filename(path: &Path) -> Option<String> {
+    let (file, _) = open_regular_file_no_follow(path).ok()?;
+    let mut reader = BufReader::new(file);
+    read_header(&mut reader).ok().map(|(_, _, name)| name)
+}
+
 // ─── Pack (encrypt) ────────────────────────────────────────────────────
 
 /// Pack (encrypt) all eligible files in a directory with progress reporting.
@@ -493,41 +613,151 @@ pub fn pack_directory_with_progress(
     };
 
     entries.sort_by_key(|e| e.file_name());
+    let entries = entries
+        .into_iter()
+        .map(|entry| {
+            let name = entry
+                .file_name()
+                .into_string()
+                .expect("validated UTF-8 name");
+            (entry.path(), name)
+        })
+        .collect();
+    pack_entries(dir, entries, password, &tx, &cancel_flag, split_size, use_md5, Vec::new());
+}
 
-    if entries.is_empty() {
+/// Pack (encrypt) the named regular files of `dir`, as Shift+E does for a
+/// whole directory: each file's chunks are written next to it and the source
+/// is removed only after it was verified. A name that is not an encryptable
+/// regular file of `dir` fails alone.
+pub fn pack_files_with_progress(
+    dir: &Path,
+    names: &[String],
+    password: &[u8],
+    tx: Sender<ProgressMessage>,
+    cancel_flag: Arc<AtomicBool>,
+    split_size_mb: u64,
+    use_md5: bool,
+) {
+    if cancel_flag.load(Ordering::Relaxed) {
         complete_directory_operation(&tx, &cancel_flag, 0, 0);
+        return;
+    }
+    let split_size = if split_size_mb == 0 {
+        u64::MAX
+    } else {
+        split_size_mb.checked_mul(1024 * 1024).unwrap_or(u64::MAX)
+    };
+    let mut entries = Vec::new();
+    let mut rejected = Vec::new();
+    for name in names {
+        match selected_file_problem(dir, name) {
+            Some(problem) => rejected.push((name.clone(), problem)),
+            None if name.ends_with(naming::EXT) => {
+                rejected.push((name.clone(), "Already an encrypted chunk".to_string()))
+            }
+            None => entries.push((dir.join(name), name.clone())),
+        }
+    }
+    pack_entries(dir, entries, password, &tx, &cancel_flag, split_size, use_md5, rejected);
+}
+
+/// Report the selected names that were refused before any work started,
+/// after the run itself was announced.
+fn send_rejected(tx: &Sender<ProgressMessage>, rejected: Vec<(String, String)>) {
+    for (name, problem) in rejected {
+        let _ = tx.send(ProgressMessage::Error(name, problem));
+    }
+}
+
+/// Why `name` cannot be taken as a selected file of `dir`, if it cannot: it
+/// must be one plain name (no separator) of an existing regular file, not a
+/// link.
+fn selected_file_problem(dir: &Path, name: &str) -> Option<String> {
+    let mut components = Path::new(name).components();
+    if name.is_empty()
+        || !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Some("Not a plain file name in the directory".to_string());
+    }
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(metadata) if metadata.file_type().is_file() => None,
+        Ok(_) => Some("Not a regular file".to_string()),
+        Err(error) => Some(format!("Cannot access the file: {}", error)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_entries(
+    dir: &Path,
+    entries: Vec<(PathBuf, String)>,
+    password: &[u8],
+    tx: &Sender<ProgressMessage>,
+    cancel_flag: &Arc<AtomicBool>,
+    split_size: u64,
+    use_md5: bool,
+    rejected: Vec<(String, String)>,
+) {
+    let initial_failures = rejected.len();
+    if entries.is_empty() {
+        progress::run_started(0, 0, 0);
+        send_rejected(tx, rejected);
+        complete_directory_operation(tx, cancel_flag, 0, initial_failures);
         return;
     }
 
     let total_files = entries.len();
     let _ = tx.send(ProgressMessage::TotalProgress(0, total_files, 0, 0));
 
-    let mut success_count = 0;
-    let mut failure_count = 0;
+    // Sizes for the byte-level progress, read only when a caller asked for it.
+    let planned: Vec<(u64, progress::PhaseTotals)> = if progress::is_active() {
+        entries
+            .iter()
+            .map(|(path, name)| {
+                let size = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+                let name_len = name.len() as u64;
+                (size, encrypt_phase_totals(size, split_size, name_len, use_md5))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    progress::run_started(
+        total_files,
+        planned.iter().map(|(size, _)| size).sum(),
+        planned.iter().map(|(_, totals)| totals.sum()).sum(),
+    );
+    send_rejected(tx, rejected);
 
-    for (i, entry) in entries.iter().enumerate() {
+    let mut success_count = 0;
+    let mut failure_count = initial_failures;
+
+    for (i, (path, name)) in entries.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
             break;
         }
-
-        let path = entry.path();
-        let name = entry
-            .file_name()
-            .into_string()
-            .expect("validated UTF-8 name");
+        let path = path.clone();
+        let name = name.clone();
 
         let _ = tx.send(ProgressMessage::FileStarted(name.clone()));
+        if let Some((size, totals)) = planned.get(i) {
+            progress::file_started(i + 1, &name, *size, *totals);
+        }
 
-        match pack_file(
+        let removal = pack_file(
             &path,
             &name,
             dir,
             password,
             split_size,
             use_md5,
-            &cancel_flag,
-        ) {
-            Ok(packed_source) => match remove_packed_source(&path, packed_source, &cancel_flag) {
+            cancel_flag,
+        )
+        .map(|packed_source| remove_packed_source(&path, packed_source, cancel_flag));
+        progress::file_finished();
+        match removal {
+            Ok(removal) => match removal {
                 Ok(PackedSourceRemoval::Removed) => {
                     success_count += 1;
                     let _ = tx.send(ProgressMessage::FileCompleted(name));
@@ -561,7 +791,7 @@ pub fn pack_directory_with_progress(
         let _ = tx.send(ProgressMessage::TotalProgress(i + 1, total_files, 0, 0));
     }
 
-    complete_directory_operation(&tx, &cancel_flag, success_count, failure_count);
+    complete_directory_operation(tx, cancel_flag, success_count, failure_count);
 }
 
 /// Pack a single file using 2-pass approach.
@@ -619,7 +849,10 @@ fn pack_file(
     };
 
     // ── Pass 2: encrypt ──
-    let mut reader = BufReader::new(file);
+    drop_cached_pages(&file);
+    let mut reader = BufReader::new(
+        PrematureEofRetryReader::new(file, info.size).reporting(progress::EncPhase::Encrypting),
+    );
     let mut read_buf = [0u8; READ_BUF_SIZE];
     let mut created_chunks: Vec<PackedChunk> = Vec::new();
     let mut second_pass_hasher = use_md5.then(Md5::new);
@@ -726,6 +959,16 @@ fn pack_file(
                 .map_err(|error| CokacencError::Io(error.into_error()))?;
             let (chunk_file, intended_sha256) = digesting_writer.finish();
             chunk_file.sync_all()?;
+            if progress::is_active() {
+                // Replace this chunk's share of the verification estimate
+                // with its real size (it is re-read four times).
+                let estimate = chunk_data_size + chunk_overhead_estimate(original_name.len() as u64);
+                let actual = chunk_file.metadata()?.len();
+                progress::correct(
+                    progress::EncPhase::Verifying,
+                    4 * (actual as i64 - estimate as i64),
+                );
+            }
             drop(chunk_file);
 
             let created = created_chunks.last_mut().expect("chunk was just recorded");
@@ -791,7 +1034,7 @@ fn pack_file(
         info,
         encrypted_sha256: encrypted_hasher.finalize().into(),
         chunks: created_chunks,
-        handle: reader.into_inner(),
+        handle: reader.into_inner().into_inner(),
     })
 }
 
@@ -845,6 +1088,14 @@ fn metadata_matches_packed_source(path: &Path, metadata: &fs::Metadata, info: &F
     stable_path_identity(path).ok().as_ref() == Some(&info.identity)
 }
 
+/// Detects a content write that overlapped a verification read: a write into
+/// an already-hashed region leaves the digest matching while the file on disk
+/// differs, so size and modification time are sampled around the read.
+///
+/// ctime is deliberately excluded. It also changes for metadata-only events
+/// that do not touch the bytes (chmod to the same mode, xattrs, link count),
+/// and such an event during the read would retain a source whose bytes were
+/// verified; content writes are still caught through size and mtime.
 fn content_metadata_unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -854,8 +1105,6 @@ fn content_metadata_unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bo
             && before.size() == after.size()
             && before.mtime() == after.mtime()
             && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
     }
     #[cfg(windows)]
     {
@@ -872,18 +1121,93 @@ fn content_metadata_unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bo
 }
 
 fn sha256_file(file: &mut File, cancel_flag: &AtomicBool) -> Result<[u8; 32], CokacencError> {
+    let expected_len = file.metadata()?.len();
     file.seek(SeekFrom::Start(0))?;
+    let mut reader =
+        PrematureEofRetryReader::new(file, expected_len).reporting(progress::EncPhase::Verifying);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; READ_BUF_SIZE];
     loop {
         check_cancelled(cancel_flag)?;
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
     }
     Ok(hasher.finalize().into())
+}
+
+enum DigestCheck {
+    Matches,
+    /// Size or mtime changed while the bytes were being read.
+    ModifiedDuringRead,
+    /// Every attempt produced a digest other than the expected one.
+    Differs,
+}
+
+/// Drop this file's clean cached pages so the next read comes from storage.
+///
+/// Measured on a macOS-hosted virtiofs share under load: a read that raced a
+/// just-synced file was answered with a short read, the kernel cached that
+/// page as zeros, and every later read through the page cache returned the
+/// zeros (for 30 s and more) although the stored bytes were correct.
+/// Verification must judge the stored bytes, not such a cached page, in both
+/// directions: a poisoned page must neither fail a correct file nor let a
+/// cached copy stand in for what is actually stored. Dirty pages are never
+/// dropped by this advice, so no written data can be lost.
+fn drop_cached_pages(file: &File) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    {
+        let _ = file;
+    }
+}
+
+/// Delays before re-reading after a digest mismatch.
+const DIGEST_RECHECK_DELAYS_MS: [u64; 4] = [50, 200, 500, 1000];
+
+/// Read the whole file and compare it with `expected`, re-reading after a
+/// mismatch.
+///
+/// Measured on a macOS-hosted virtiofs share under load: shortly after a file
+/// was written and synced, one read returned bytes that did not match what
+/// was written (after a transient premature EOF), while every read a moment
+/// later returned the correct bytes. A single read therefore cannot tell a
+/// transient read inconsistency from changed content.
+///
+/// Re-reading does not weaken the check: a result is accepted only when one
+/// complete read equals the independently recorded digest and size/mtime did
+/// not change during that read. Real content changes fail every attempt.
+fn check_digest_with_recheck(
+    file: &mut File,
+    expected: &[u8; 32],
+    cancel_flag: &AtomicBool,
+) -> Result<(DigestCheck, fs::Metadata), CokacencError> {
+    let mut delays = DIGEST_RECHECK_DELAYS_MS.iter();
+    loop {
+        drop_cached_pages(file);
+        let before = file.metadata()?;
+        let actual = sha256_file(file, cancel_flag)?;
+        let after = file.metadata()?;
+        if !content_metadata_unchanged(&before, &after) {
+            return Ok((DigestCheck::ModifiedDuringRead, after));
+        }
+        if actual == *expected {
+            return Ok((DigestCheck::Matches, after));
+        }
+        match delays.next() {
+            Some(delay) => {
+                check_cancelled(cancel_flag)?;
+                progress::recheck(progress::EncPhase::Verifying, after.len());
+                std::thread::sleep(std::time::Duration::from_millis(*delay));
+            }
+            None => return Ok((DigestCheck::Differs, after)),
+        }
+    }
 }
 
 fn verify_packed_chunk(
@@ -907,15 +1231,24 @@ fn verify_packed_chunk(
         )));
     }
 
-    let before = chunk.handle.metadata()?;
-    let actual_sha256 = sha256_file(&mut chunk.handle, cancel_flag)?;
-    let after = chunk.handle.metadata()?;
-    if !content_metadata_unchanged(&before, &after)
-        || !after.file_type().is_file()
-        || stable_file_identity(&chunk.handle)? != chunk.identity
+    let (check, after) =
+        check_digest_with_recheck(&mut chunk.handle, &expected_sha256, cancel_flag)?;
+    if stable_file_identity(&chunk.handle)? != chunk.identity
         || stable_path_identity(&chunk.path)? != chunk.identity
-        || actual_sha256 != expected_sha256
+        || !fs::symlink_metadata(&chunk.path)?.file_type().is_file()
     {
+        return Err(CokacencError::Other(format!(
+            "Encrypted output chunk changed identity before source deletion: '{}'",
+            chunk.path.display()
+        )));
+    }
+    if !after.file_type().is_file() || matches!(check, DigestCheck::ModifiedDuringRead) {
+        return Err(CokacencError::Other(format!(
+            "Encrypted output chunk was modified while it was being verified: '{}'",
+            chunk.path.display()
+        )));
+    }
+    if matches!(check, DigestCheck::Differs) {
         return Err(CokacencError::Other(format!(
             "Encrypted output chunk bytes changed before source deletion: '{}'",
             chunk.path.display()
@@ -978,8 +1311,8 @@ fn cleanup_created_chunks(chunks: &[PackedChunk]) -> Vec<String> {
 
 /// Rebind the quarantined pathname to the original open object and prove that
 /// its complete current byte stream is exactly the stream that was encrypted.
-/// Metadata is sampled around hashing so a concurrent writer cannot quietly
-/// produce a mixed read while restoring only the modification time.
+/// Metadata is sampled around hashing so a write into an already-hashed
+/// region during this read cannot leave a matching digest unnoticed.
 fn verify_quarantined_packed_source(
     path: &Path,
     handle: &mut File,
@@ -996,15 +1329,20 @@ fn verify_quarantined_packed_source(
         ));
     }
 
-    let before = handle.metadata()?;
-    let actual_sha256 = sha256_file(handle, cancel_flag)?;
-    let after = handle.metadata()?;
-    if !content_metadata_unchanged(&before, &after)
-        || after.len() != info.size
-        || stable_file_identity(handle)? != info.identity
+    let (check, after) = check_digest_with_recheck(handle, encrypted_sha256, cancel_flag)?;
+    if stable_file_identity(handle)? != info.identity
         || stable_path_identity(path)? != info.identity
-        || actual_sha256 != *encrypted_sha256
     {
+        return Err(CokacencError::Other(
+            "Source was replaced while it was being verified".to_string(),
+        ));
+    }
+    if matches!(check, DigestCheck::ModifiedDuringRead) {
+        return Err(CokacencError::Other(
+            "Source bytes changed while they were being verified".to_string(),
+        ));
+    }
+    if after.len() != info.size || matches!(check, DigestCheck::Differs) {
         return Err(CokacencError::Other(
             "Source bytes changed while or after they were encrypted".to_string(),
         ));
@@ -1072,6 +1410,65 @@ fn remove_packed_source_impl<F>(
 where
     F: FnOnce(&Path),
 {
+    let PackedSource {
+        info,
+        encrypted_sha256,
+        mut chunks,
+        handle,
+    } = packed;
+    let result = remove_packed_source_steps(
+        path,
+        &info,
+        &encrypted_sha256,
+        &mut chunks,
+        handle,
+        cancel_flag,
+        after_initial_verification,
+    );
+    match result {
+        // A stop asked for while the source was being removed: the source is
+        // back at its name (the steps restore it), so the chunks made for it
+        // go too. The file is left as it was, with nothing half done beside
+        // it. Other failures keep the chunks, as before.
+        Err(error)
+            if cancel_flag.load(Ordering::Relaxed)
+                && stable_path_identity(path).ok() == Some(info.identity) =>
+        {
+            let mut notes = cleanup_created_chunks(&chunks);
+            if let Some(parent) = path.parent() {
+                if let Err(sync_error) = sync_directory(parent) {
+                    notes.push(format!(
+                        "the archive directory cleanup could not be persisted: {}",
+                        sync_error
+                    ));
+                }
+            }
+            if notes.is_empty() {
+                Err(error)
+            } else {
+                Err(CokacencError::Other(format!(
+                    "{}; cleanup details: {}",
+                    error,
+                    notes.join("; ")
+                )))
+            }
+        }
+        other => other,
+    }
+}
+
+fn remove_packed_source_steps<F>(
+    path: &Path,
+    info: &FileInfo,
+    encrypted_sha256: &[u8; 32],
+    chunks: &mut Vec<PackedChunk>,
+    mut handle: File,
+    cancel_flag: &AtomicBool,
+    after_initial_verification: F,
+) -> Result<PackedSourceRemoval, CokacencError>
+where
+    F: FnOnce(&Path),
+{
     check_cancelled(cancel_flag)?;
     let parent = path.parent().ok_or_else(|| {
         CokacencError::Other(format!("Source path has no parent: {}", path.display()))
@@ -1099,12 +1496,6 @@ where
         ));
     }
 
-    let PackedSource {
-        info,
-        encrypted_sha256,
-        mut chunks,
-        mut handle,
-    } = packed;
     if let Err(error) = verify_quarantined_packed_source(
         &quarantine_path,
         &mut handle,
@@ -1119,7 +1510,7 @@ where
             error,
         ));
     }
-    if let Err(error) = verify_packed_chunks(&mut chunks, cancel_flag) {
+    if let Err(error) = verify_packed_chunks(chunks, cancel_flag) {
         return Err(restore_quarantined_source_after_failure(
             path,
             &quarantine_path,
@@ -1163,7 +1554,7 @@ where
             error,
         ));
     }
-    if let Err(error) = verify_packed_chunks(&mut chunks, cancel_flag) {
+    if let Err(error) = verify_packed_chunks(chunks, cancel_flag) {
         drop(deletion);
         return Err(restore_quarantined_source_after_failure(
             path,
@@ -1228,13 +1619,10 @@ fn verify_quarantined_chunk(
             chunk.quarantined.display()
         )));
     }
-    let before = file.metadata()?;
-    let sha256 = sha256_file(&mut file, cancel_flag)?;
-    let after = file.metadata()?;
-    if !content_metadata_unchanged(&before, &after)
+    let (check, _) = check_digest_with_recheck(&mut file, &chunk.read_sha256, cancel_flag)?;
+    if !matches!(check, DigestCheck::Matches)
         || stable_file_identity(&file)? != chunk.identity
         || stable_path_identity(&chunk.quarantined)? != chunk.identity
-        || sha256 != chunk.read_sha256
     {
         return Err(CokacencError::Other(format!(
             "Encrypted chunk bytes changed during decryption or quarantine: '{}'",
@@ -1573,16 +1961,108 @@ pub fn unpack_directory_with_progress(
         }
     };
 
-    if groups.is_empty() {
+    unpack_groups(dir, groups, password, &tx, &cancel_flag, Vec::new());
+}
+
+/// Unpack (decrypt) the archive groups of the named `.cokacenc` chunks of
+/// `dir`. A group is always decrypted whole, from all of its chunks, even
+/// when only one of them was named. A name that is not a chunk fails alone.
+pub fn unpack_files_with_progress(
+    dir: &Path,
+    names: &[String],
+    password: &[u8],
+    tx: Sender<ProgressMessage>,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    if cancel_flag.load(Ordering::Relaxed) {
         complete_directory_operation(&tx, &cancel_flag, 0, 0);
+        return;
+    }
+    let all = match naming::group_enc_files(dir) {
+        Ok(groups) => groups,
+        Err(e) => {
+            let _ = tx.send(ProgressMessage::Error(
+                String::new(),
+                format!("Read dir error: {}", e),
+            ));
+            let _ = tx.send(ProgressMessage::Completed(0, 1));
+            return;
+        }
+    };
+    let mut wanted = BTreeSet::new();
+    let mut rejected = Vec::new();
+    for name in names {
+        if let Some(problem) = selected_file_problem(dir, name) {
+            rejected.push((name.clone(), problem));
+            continue;
+        }
+        let group = all.iter().find(|(_, chunks)| {
+            chunks
+                .iter()
+                .any(|chunk| chunk.path.file_name().and_then(|n| n.to_str()) == Some(name.as_str()))
+        });
+        match group {
+            Some((group_id, _)) => {
+                wanted.insert(group_id.clone());
+            }
+            None => rejected.push((name.clone(), "Not an encrypted chunk".to_string())),
+        }
+    }
+    let groups = all
+        .into_iter()
+        .filter(|(group_id, _)| wanted.contains(group_id))
+        .collect();
+    unpack_groups(dir, groups, password, &tx, &cancel_flag, rejected);
+}
+
+fn unpack_groups(
+    dir: &Path,
+    groups: std::collections::BTreeMap<String, Vec<naming::EncFileInfo>>,
+    password: &[u8],
+    tx: &Sender<ProgressMessage>,
+    cancel_flag: &Arc<AtomicBool>,
+    rejected: Vec<(String, String)>,
+) {
+    let initial_failures = rejected.len();
+    if groups.is_empty() {
+        progress::run_started(0, 0, 0);
+        send_rejected(tx, rejected);
+        complete_directory_operation(tx, cancel_flag, 0, initial_failures);
         return;
     }
 
     let total_groups = groups.len();
     let _ = tx.send(ProgressMessage::TotalProgress(0, total_groups, 0, 0));
 
+    // Sizes and original names for the byte-level progress, read only when a
+    // caller asked for it.
+    let planned: Vec<(String, u64, progress::PhaseTotals)> = if progress::is_active() {
+        groups
+            .iter()
+            .map(|(group_id, chunks)| {
+                let bytes: u64 = chunks
+                    .iter()
+                    .map(|chunk| fs::symlink_metadata(&chunk.path).map(|m| m.len()).unwrap_or(0))
+                    .sum();
+                let name = chunks
+                    .first()
+                    .and_then(|chunk| chunk_header_filename(&chunk.path))
+                    .unwrap_or_else(|| group_id.clone());
+                (name, bytes, decrypt_phase_totals(bytes))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    progress::run_started(
+        total_groups,
+        planned.iter().map(|(_, bytes, _)| bytes).sum(),
+        planned.iter().map(|(_, _, totals)| totals.sum()).sum(),
+    );
+    send_rejected(tx, rejected);
+
     let mut success_count = 0;
-    let mut failure_count = 0;
+    let mut failure_count = initial_failures;
 
     for (i, (group_id, chunks)) in groups.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -1593,8 +2073,13 @@ pub fn unpack_directory_with_progress(
             "{}...",
             &group_id[..8.min(group_id.len())]
         )));
+        if let Some((name, bytes, totals)) = planned.get(i) {
+            progress::file_started(i + 1, name, *bytes, *totals);
+        }
 
-        match unpack_file_group(dir, chunks, password, &tx, &cancel_flag) {
+        let unpacked = unpack_file_group(dir, chunks, password, tx, cancel_flag);
+        progress::file_finished();
+        match unpacked {
             Ok(original_name) => {
                 success_count += 1;
                 let _ = tx.send(ProgressMessage::FileCompleted(original_name));
@@ -1608,7 +2093,7 @@ pub fn unpack_directory_with_progress(
         let _ = tx.send(ProgressMessage::TotalProgress(i + 1, total_groups, 0, 0));
     }
 
-    complete_directory_operation(&tx, &cancel_flag, success_count, failure_count);
+    complete_directory_operation(tx, cancel_flag, success_count, failure_count);
 }
 
 /// Decrypt and merge a group of chunk files into the original file.
@@ -1659,8 +2144,13 @@ fn unpack_file_group(
         check_cancelled(cancel_flag)?;
         let (enc_file, chunk_identity) = open_encrypted_chunk(&chunk_info.path)?;
         let chunk_metadata_before = enc_file.metadata()?;
+        drop_cached_pages(&enc_file);
+        let chunk_len = chunk_metadata_before.len();
         let mut reader = BufReader::new(CancellableReader {
-            inner: Sha256Reader::new(enc_file),
+            inner: Sha256Reader::new(
+                PrematureEofRetryReader::new(enc_file, chunk_len)
+                    .reporting(progress::EncPhase::Decrypting),
+            ),
             cancel_flag,
         });
 
@@ -1729,7 +2219,8 @@ fn unpack_file_group(
         }
 
         let digesting_reader = reader.into_inner().inner;
-        let (enc_file, read_sha256) = digesting_reader.finish();
+        let (retrying_reader, read_sha256) = digesting_reader.finish();
+        let enc_file = retrying_reader.into_inner();
         let chunk_metadata_after = enc_file.metadata()?;
         if !content_metadata_unchanged(&chunk_metadata_before, &chunk_metadata_after)
             || stable_file_identity(&enc_file)? != chunk_identity
@@ -1843,7 +2334,16 @@ fn unpack_file_group(
         ));
     }
 
-    delete_quarantined_chunks(dir, &quarantine_dir, quarantined_chunks, cancel_flag)?;
+    // The plaintext is complete, verified (MD5, size) and durable: the file
+    // is decrypted. A stop asked for from here on no longer applies to it, or
+    // the chunks would be restored beside the published plaintext and the
+    // same file would exist twice. Removing the chunks still re-verifies them.
+    delete_quarantined_chunks(
+        dir,
+        &quarantine_dir,
+        quarantined_chunks,
+        &AtomicBool::new(false),
+    )?;
 
     Ok(safe_name.to_string())
 }
@@ -2154,7 +2654,13 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("Cancelled"));
         assert_eq!(fs::read(&path).unwrap(), b"keep original");
-        assert!(first_chunk_path(temp.path()).exists());
+        // The restored source stands alone: the chunks made for it are gone,
+        // so a later encryption or decryption meets no duplicate.
+        let left: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("payload")]);
     }
 
     #[test]
@@ -2256,6 +2762,176 @@ mod tests {
                 .starts_with(".cokacenc-delete-")));
     }
 
+    /// Reproduces the measured virtiofs behaviour: reads report end-of-file
+    /// a few times before the already-written bytes become readable.
+    struct TransientEofReader {
+        data: Vec<u8>,
+        position: usize,
+        spurious_eofs_left: usize,
+    }
+
+    impl Read for TransientEofReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.spurious_eofs_left > 0 {
+                self.spurious_eofs_left -= 1;
+                return Ok(0);
+            }
+            let read = buffer.len().min(self.data.len() - self.position);
+            buffer[..read].copy_from_slice(&self.data[self.position..self.position + read]);
+            self.position += read;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn digest_recheck_rejects_content_that_really_differs() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        fs::write(&path, b"actual content").unwrap();
+        let expected: [u8; 32] = Sha256::digest(b"expected content").into();
+        let mut file = File::open(&path).unwrap();
+        let started = std::time::Instant::now();
+        let (check, _) = check_digest_with_recheck(&mut file, &expected, &AtomicBool::new(false)).unwrap();
+        assert!(matches!(check, DigestCheck::Differs));
+        // Every scheduled re-read was performed before giving up.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1750));
+    }
+
+    #[test]
+    fn digest_recheck_accepts_only_a_complete_read_of_the_expected_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        fs::write(&path, b"expected content").unwrap();
+        let expected: [u8; 32] = Sha256::digest(b"expected content").into();
+        let mut file = File::open(&path).unwrap();
+        let started = std::time::Instant::now();
+        let (check, _) = check_digest_with_recheck(&mut file, &expected, &AtomicBool::new(false)).unwrap();
+        assert!(matches!(check, DigestCheck::Matches));
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn premature_eof_is_retried_until_the_expected_bytes_arrive() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let source = TransientEofReader { data: data.clone(), position: 0, spurious_eofs_left: 3 };
+        let mut reader = PrematureEofRetryReader::new(source, data.len() as u64);
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        assert_eq!(read, data);
+    }
+
+    #[test]
+    fn a_really_shorter_file_still_ends_after_bounded_retries() {
+        let data = vec![7u8; 1000];
+        let source = TransientEofReader { data: data.clone(), position: 0, spurious_eofs_left: 0 };
+        // The file claims 2000 bytes but only 1000 exist.
+        let mut reader = PrematureEofRetryReader::new(source, 2000);
+        let started = std::time::Instant::now();
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        assert_eq!(read, data);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn reads_at_the_expected_end_do_not_wait() {
+        let source = TransientEofReader { data: vec![1, 2, 3], position: 0, spurious_eofs_left: 0 };
+        let mut reader = PrematureEofRetryReader::new(source, 3);
+        let mut read = Vec::new();
+        let started = std::time::Instant::now();
+        reader.read_to_end(&mut read).unwrap();
+        assert_eq!(read, vec![1, 2, 3]);
+        assert!(started.elapsed() < std::time::Duration::from_millis(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_metadata_check_ignores_ctime_only_changes_but_not_writes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("payload");
+        fs::write(&path, b"content").unwrap();
+        let before = fs::metadata(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Re-applying the same mode changes only ctime.
+        fs::set_permissions(&path, fs::Permissions::from_mode(before.mode() & 0o7777)).unwrap();
+        let after_chmod = fs::metadata(&path).unwrap();
+        assert_ne!(
+            (before.ctime(), before.ctime_nsec()),
+            (after_chmod.ctime(), after_chmod.ctime_nsec()),
+            "the filesystem must expose the ctime change for this test to be meaningful"
+        );
+        assert!(content_metadata_unchanged(&before, &after_chmod));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, b"CONTENT").unwrap();
+        let after_write = fs::metadata(&path).unwrap();
+        assert!(!content_metadata_unchanged(&before, &after_write));
+    }
+
+    /// A metadata-only change while the final verification reads the source
+    /// and the chunk (host attribute refresh, xattrs, chmod to the same mode)
+    /// must not retain a source whose bytes were verified.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_ctime_only_changes_do_not_retain_a_verified_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("payload.bin");
+        let data: Vec<u8> = (0..(24 * 1024 * 1024u32)).map(|i| (i * 31 % 251) as u8).collect();
+        fs::write(&file_path, &data).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let packed = pack_file(
+            &file_path,
+            "payload.bin",
+            temp_dir.path(),
+            b"test-key",
+            u64::MAX,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let chunk = first_chunk_path(temp_dir.path());
+        let quarantine_parent = temp_dir.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let toucher = {
+            let stop = Arc::clone(&stop);
+            let chunk = chunk.clone();
+            std::thread::spawn(move || {
+                let mut touches = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = fs::set_permissions(&chunk, fs::Permissions::from_mode(0o600));
+                    // The source is moved into a private quarantine directory
+                    // during removal; touch it wherever it currently is.
+                    for entry in fs::read_dir(&quarantine_parent).unwrap().flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name == "payload.bin" {
+                            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644));
+                        } else if name.starts_with(".cokacenc-delete-") {
+                            let _ = fs::set_permissions(
+                                entry.path().join("source"),
+                                fs::Permissions::from_mode(0o644),
+                            );
+                        }
+                    }
+                    touches += 1;
+                }
+                touches
+            })
+        };
+
+        let result = remove_packed_source(&file_path, packed, &AtomicBool::new(false));
+        stop.store(true, Ordering::Relaxed);
+        let touches = toucher.join().unwrap();
+
+        assert!(touches > 0);
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(!file_path.exists());
+        assert!(chunk.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn pack_without_md5_detects_same_inode_byte_change_with_restored_mtime() {
@@ -2285,6 +2961,62 @@ mod tests {
         let error = remove_packed_source(&file_path, packed, &AtomicBool::new(false)).unwrap_err();
         assert!(error.to_string().contains("Source bytes changed"));
         assert_eq!(fs::read(&file_path).unwrap(), b"modified-content");
+        assert!(first_chunk_path(temp_dir.path()).exists());
+    }
+
+    #[test]
+    fn a_stop_during_source_removal_restores_the_source_and_removes_its_chunks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("payload.txt");
+        fs::write(&file_path, b"original-content").unwrap();
+        let packed = pack_file(
+            &file_path,
+            "payload.txt",
+            temp_dir.path(),
+            b"test-key",
+            u64::MAX,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(first_chunk_path(temp_dir.path()).exists());
+
+        let cancel = AtomicBool::new(false);
+        let error = remove_packed_source_impl(&file_path, packed, &cancel, |_| {
+            // SIGTERM arrives while the quarantined source is being checked.
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("Cancelled"), "{error}");
+        assert_eq!(fs::read(&file_path).unwrap(), b"original-content");
+        let left: Vec<_> = fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["payload.txt".to_string()], "{left:?}");
+    }
+
+    #[test]
+    fn a_verification_failure_that_is_not_a_stop_keeps_the_chunks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("payload.txt");
+        fs::write(&file_path, b"original-content").unwrap();
+        let packed = pack_file(
+            &file_path,
+            "payload.txt",
+            temp_dir.path(),
+            b"test-key",
+            u64::MAX,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let error = remove_packed_source_impl(&file_path, packed, &AtomicBool::new(false), |quarantined| {
+            fs::write(quarantined, b"changed-content!").unwrap();
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("the source was restored"), "{error}");
         assert!(first_chunk_path(temp_dir.path()).exists());
     }
 
