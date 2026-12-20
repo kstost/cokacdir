@@ -964,6 +964,28 @@ fn run_crypto_cli_json(
     Ok(CryptoCliEnd::Done)
 }
 
+/// `--enc-names <FILE>...`: what each `.cokacenc` chunk says about itself,
+/// read from its plaintext header without the key: one JSON object a line,
+/// `{"v":1,"path","name","group","index"}` or `{"v":1,"path","error"}`, in the
+/// order given. For programs that list archives under their original names,
+/// as the file panel does.
+fn print_enc_names(paths: &[String]) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    for path in paths {
+        let line = match crate::enc::describe_chunk(std::path::Path::new(path)) {
+            Ok(chunk) => serde_json::json!({
+                "v": 1, "path": path, "name": chunk.name, "group": chunk.group, "index": chunk.index,
+            }),
+            Err(error) => serde_json::json!({"v": 1, "path": path, "error": error.to_string()}),
+        };
+        if writeln!(stdout, "{}", line).is_err() {
+            return;
+        }
+    }
+    let _ = stdout.flush();
+}
+
 fn print_help() {
     println!("cokacdir {} - Multi-panel terminal file manager", VERSION);
     println!();
@@ -992,6 +1014,8 @@ fn print_help() {
     println!("        --json              With --encrypt/--decrypt: one JSON event per line on");
     println!("                            stdout, including byte progress per phase. SIGTERM or");
     println!("                            SIGINT stops safely (exit 130)");
+    println!("    --enc-names <FILE>...   Print each .cokacenc chunk's original file name (JSON lines;");
+    println!("                            read from its header, no key needed)");
     println!("    --md5 <FILE>...         Add content MD5 before each filename's final dot");
     println!("    --md5check <FILE>...    Verify filename MD5 values against file content");
     println!("    --ccserver-token-file <PATH>");
@@ -3213,6 +3237,16 @@ fn main() -> io::Result<()> {
                         std::process::exit(1);
                     }
                 }
+                return Ok(());
+            }
+            "--enc-names" => {
+                let paths = &args[i + 1..];
+                if i != 1 || paths.is_empty() || paths.iter().any(|path| path.starts_with('-')) {
+                    eprintln!("Error: --enc-names requires <FILE>...");
+                    eprintln!("Usage: cokacdir --enc-names <FILE>...");
+                    std::process::exit(2);
+                }
+                print_enc_names(paths);
                 return Ok(());
             }
             "--md5" | "--md5check" => {

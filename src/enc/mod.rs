@@ -559,9 +559,33 @@ fn decrypt_phase_totals(chunk_bytes: u64) -> progress::PhaseTotals {
 
 /// The original file name stored in a chunk's plaintext header.
 fn chunk_header_filename(path: &Path) -> Option<String> {
-    let (file, _) = open_regular_file_no_follow(path).ok()?;
+    describe_chunk(path).ok().map(|chunk| chunk.name)
+}
+
+/// What a `.cokacenc` chunk says about itself without being decrypted: the
+/// original file name from its plaintext header (the file panel shows it
+/// instead of the chunk's opaque name) and, from the chunk's own name, its
+/// archive group and position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkDescription {
+    pub name: String,
+    pub group: Option<String>,
+    pub index: Option<usize>,
+}
+
+pub fn describe_chunk(path: &Path) -> Result<ChunkDescription, CokacencError> {
+    let (file, _) = open_regular_file_no_follow(path)?;
     let mut reader = BufReader::new(file);
-    read_header(&mut reader).ok().map(|(_, _, name)| name)
+    let (_, _, name) = read_header(&mut reader)?;
+    if name.is_empty() {
+        return Err(CokacencError::Other("The chunk header holds no file name".to_string()));
+    }
+    let parsed = naming::parse_enc_filename(path);
+    Ok(ChunkDescription {
+        name,
+        group: parsed.as_ref().map(|info| info.group_id.clone()),
+        index: parsed.map(|info| info.seq_index),
+    })
 }
 
 // ─── Pack (encrypt) ────────────────────────────────────────────────────
@@ -2962,6 +2986,34 @@ mod tests {
         assert!(error.to_string().contains("Source bytes changed"));
         assert_eq!(fs::read(&file_path).unwrap(), b"modified-content");
         assert!(first_chunk_path(temp_dir.path()).exists());
+    }
+
+    #[test]
+    fn a_chunk_describes_its_original_name_group_and_position_without_the_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("한글 이름.txt");
+        fs::write(&file_path, b"secret").unwrap();
+        let packed = pack_file(
+            &file_path,
+            "한글 이름.txt",
+            temp_dir.path(),
+            b"test-key",
+            u64::MAX,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        remove_packed_source(&file_path, packed, &AtomicBool::new(false)).unwrap();
+        let chunk = first_chunk_path(temp_dir.path());
+
+        let described = describe_chunk(&chunk).unwrap();
+
+        assert_eq!(described.name, "한글 이름.txt");
+        assert_eq!(described.index, Some(0));
+        assert_eq!(described.group.as_ref().map(String::len), Some(16));
+        let other = temp_dir.path().join("plain.cokacenc");
+        fs::write(&other, b"not a chunk").unwrap();
+        assert!(describe_chunk(&other).is_err());
     }
 
     #[test]
